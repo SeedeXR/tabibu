@@ -4,12 +4,17 @@
 //! directories that can be **regenerated from source** across common stacks:
 //! Rust `target/`, Node `node_modules/`, Python `__pycache__`/`.venv`,
 //! Gradle/Java `build`/`.gradle`, Xcode `DerivedData`, CocoaPods `Pods/`,
-//! Flutter `.dart_tool/`, Terraform `.terraform/`, and so on.
+//! Flutter `.dart_tool/`, Terraform `.terraform/`, Lean `.lake/`, graphify
+//! `graphify-out/`, and C/C++ CMake/Meson build trees (`build`, `build_*`,
+//! `build-asan`, … — any name), and so on.
 //!
 //! Safety invariant: a directory is only flagged when it is unambiguously an
-//! artifact (e.g. `node_modules`, `.venv`) OR its parent holds a matching
-//! project manifest (e.g. `target/` next to `Cargo.toml`) — so we never flag a
-//! hand-authored folder that merely happens to be named `build` or `dist`.
+//! artifact (e.g. `node_modules`), its parent holds a matching project manifest
+//! (e.g. `target/` next to `Cargo.toml`), and/or its own contents prove what it
+//! is (`.venv` holds `pyvenv.cfg`) — so we never flag a hand-authored folder
+//! that merely happens to be named `build` or `dist`. C/C++ build trees are
+//! matched by content alone: a `CMakeCache.txt` / Meson `meson-info.json` that
+//! names a DIFFERENT, still-existing source tree (so it can be regenerated).
 //! Recognized artifact dirs are NOT descended into (their contents are counted
 //! once, as a unit). Symlinks are never followed.
 
@@ -38,6 +43,9 @@ struct Rule {
     /// files (a project manifest) — the guard against false positives for
     /// generic names like `build`/`dist`/`target`.
     markers: &'static [&'static str],
+    /// If non-empty, the artifact dir ITSELF must contain at least one of these
+    /// — proof of what it holds (a venv's `pyvenv.cfg`, graphify's `graph.json`).
+    inner: &'static [&'static str],
 }
 
 const RULES: &[Rule] = &[
@@ -46,54 +54,63 @@ const RULES: &[Rule] = &[
         kind: "node-modules",
         rebuild: "npm/yarn/pnpm install",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: "target",
         kind: "rust-target",
         rebuild: "cargo build",
         markers: &["Cargo.toml"],
+        inner: &[],
     },
     Rule {
         name: "target",
         kind: "maven-target",
         rebuild: "mvn package",
         markers: &["pom.xml"],
+        inner: &[],
     },
     Rule {
         name: ".next",
         kind: "next-build",
         rebuild: "next build",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".nuxt",
         kind: "nuxt-build",
         rebuild: "nuxt build",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".svelte-kit",
         kind: "sveltekit-build",
         rebuild: "vite build",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".turbo",
         kind: "turbo-cache",
         rebuild: "regenerated on build",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".parcel-cache",
         kind: "parcel-cache",
         rebuild: "regenerated on build",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: "dist",
         kind: "dist",
         rebuild: "your build step",
         markers: &["package.json", "pyproject.toml", "setup.py"],
+        inner: &[],
     },
     Rule {
         name: "build",
@@ -103,76 +120,113 @@ const RULES: &[Rule] = &[
             "package.json",
             "build.gradle",
             "build.gradle.kts",
-            "CMakeLists.txt",
+            // No CMakeLists.txt here: a CMake build tree is recognized by its own
+            // CMakeCache.txt (any name) in `native_build`, never by name alone.
             "pubspec.yaml",
             "pom.xml",
         ],
+        inner: &[],
     },
     Rule {
         name: "__pycache__",
         kind: "python-cache",
         rebuild: "regenerated on run",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".pytest_cache",
         kind: "pytest-cache",
         rebuild: "regenerated on test",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".mypy_cache",
         kind: "mypy-cache",
         rebuild: "regenerated on check",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".ruff_cache",
         kind: "ruff-cache",
         rebuild: "regenerated on lint",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".gradle",
         kind: "gradle-cache",
         rebuild: "gradle build",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: ".dart_tool",
         kind: "dart-tool",
         rebuild: "dart/flutter pub get",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: "Pods",
         kind: "cocoapods",
         rebuild: "pod install",
         markers: &["Podfile"],
+        inner: &[],
     },
     Rule {
         name: ".venv",
         kind: "python-venv",
         rebuild: "recreate the venv",
         markers: &[],
+        // PEP 405: a real virtualenv holds pyvenv.cfg; a hand-named "venv" doesn't.
+        inner: &["pyvenv.cfg"],
     },
     Rule {
         name: "venv",
         kind: "python-venv",
         rebuild: "recreate the venv",
         markers: &[],
+        // PEP 405: a real virtualenv holds pyvenv.cfg; a hand-named "venv" doesn't.
+        inner: &["pyvenv.cfg"],
     },
     Rule {
         name: ".terraform",
         kind: "terraform",
         rebuild: "terraform init",
         markers: &[],
+        inner: &[],
     },
     Rule {
         name: "DerivedData",
         kind: "xcode-derived",
         rebuild: "Xcode rebuild",
         markers: &[],
+        inner: &[],
+    },
+    Rule {
+        name: ".lake",
+        kind: "lean-lake",
+        rebuild: "lake build",
+        markers: &["lakefile.lean", "lakefile.toml"],
+        inner: &[],
+    },
+    Rule {
+        // Pre-2024 Lake kept dependencies here instead of `.lake/packages`.
+        name: "lake-packages",
+        kind: "lean-lake",
+        rebuild: "lake build",
+        markers: &["lakefile.lean", "lakefile.toml"],
+        inner: &[],
+    },
+    Rule {
+        name: "graphify-out",
+        kind: "graphify-out",
+        rebuild: "re-run graphify (re-extraction spends LLM tokens)",
+        markers: &[],
+        inner: &["graph.json"],
     },
 ];
 
@@ -234,7 +288,52 @@ fn rule_for(name: &str, parent: &Path) -> Option<&'static Rule> {
     RULES.iter().find(|r| {
         r.name == name
             && (r.markers.is_empty() || r.markers.iter().any(|m| parent.join(m).exists()))
+            && (r.inner.is_empty() || r.inner.iter().any(|m| parent.join(name).join(m).exists()))
     })
+}
+
+/// A C/C++ out-of-source build tree, whatever it is named (`build`, `build_ci`,
+/// `build-asan`, `cmake-build-debug`, `out/release`, …). Recognized by CONTENT
+/// only, and only when regenerable: the tree's own record of its source dir
+/// (CMake's `CMAKE_HOME_DIRECTORY`, Meson's `directories.source`) must name a
+/// DIFFERENT directory that still holds the project file, and the tree must not
+/// hold a project file itself. An in-source build (the cache sits in the source
+/// tree), a COPY of such a project (`cp -r proj proj-v2` — its cache still names
+/// `proj`), a build dir that contains its own source, or one whose source is gone
+/// is never flagged — deleting those would lose source or leave nothing to
+/// rebuild from.
+fn native_build(dir: &Path) -> Option<(&'static str, &'static str)> {
+    let (kind, rebuild, project_file, src) =
+        if let Ok(cache) = std::fs::read_to_string(dir.join("CMakeCache.txt")) {
+            let src = cache
+                .lines()
+                .find_map(|l| l.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))?;
+            (
+                "cmake-build",
+                "re-run cmake, then build",
+                "CMakeLists.txt",
+                PathBuf::from(src),
+            )
+        } else {
+            let info = std::fs::read(dir.join("meson-info/meson-info.json")).ok()?;
+            let info: serde_json::Value = serde_json::from_slice(&info).ok()?;
+            let src = info["directories"]["source"].as_str()?;
+            (
+                "meson-build",
+                "meson setup, then build",
+                "meson.build",
+                PathBuf::from(src),
+            )
+        };
+    // Resolve both sides (the cache records real paths; the walk's are lexical).
+    let (dir, src) = (
+        std::fs::canonicalize(dir).ok()?,
+        std::fs::canonicalize(src).ok()?,
+    );
+    let regenerable = !src.starts_with(&dir)
+        && src.join(project_file).is_file()
+        && !dir.join(project_file).exists();
+    regenerable.then_some((kind, rebuild))
 }
 
 fn walk(dir: &Path, home: &Path, cancel: &CancelToken, out: &mut Vec<DevArtifact>) {
@@ -264,24 +363,20 @@ fn walk(dir: &Path, home: &Path, cancel: &CancelToken, out: &mut Vec<DevArtifact
             // Info.plist check keeps a source repo merely NAMED `todo.app` scanned.
             continue;
         }
-        if let Some(rule) = rule_for(&name, dir) {
-            // A "venv"/".venv" is only a real virtualenv if it holds pyvenv.cfg
-            // (PEP 405) — otherwise a hand-named folder called "venv" would be
-            // flagged. If it isn't one, fall through and treat it as a normal dir.
-            if rule.kind != "python-venv" || path.join("pyvenv.cfg").exists() {
-                // Physical (allocated) bytes, like the rest of the app — the
-                // logical length overstates what trashing actually frees.
-                let size = tabibu_walk::size_tree(&path, cancel, Some(0))
-                    .map_or(0, |node| node.alloc_bytes);
-                out.push(DevArtifact {
-                    path,
-                    kind: rule.kind,
-                    size_bytes: size,
-                    rebuild: rule.rebuild,
-                });
-                // Prune: an artifact dir is counted as a unit, not descended into.
-                continue;
-            }
+        let hit = native_build(&path).or_else(|| rule_for(&name, dir).map(|r| (r.kind, r.rebuild)));
+        if let Some((kind, rebuild)) = hit {
+            // Physical (allocated) bytes, like the rest of the app — the
+            // logical length overstates what trashing actually frees.
+            let size =
+                tabibu_walk::size_tree(&path, cancel, Some(0)).map_or(0, |node| node.alloc_bytes);
+            out.push(DevArtifact {
+                path,
+                kind,
+                size_bytes: size,
+                rebuild,
+            });
+            // Prune: an artifact dir is counted as a unit, not descended into.
+            continue;
         }
         walk(&path, home, cancel, out);
     }
@@ -438,6 +533,89 @@ mod tests {
         assert!(
             !arts.iter().any(|a| a.path.ends_with("notes/venv")),
             "a folder named venv without pyvenv.cfg is NOT flagged"
+        );
+    }
+
+    #[test]
+    fn native_lean_and_graphify_artifacts_need_proof_of_regenerability() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cache = |build: &str, src: &Path| {
+            touch(&root.join(build).join("CMakeFiles/x.o"));
+            fs::write(
+                root.join(build).join("CMakeCache.txt"),
+                format!("# cache\nCMAKE_HOME_DIRECTORY:INTERNAL={}\n", src.display()),
+            )
+            .unwrap();
+        };
+        // C/C++: out-of-source CMake trees under ANY name → flagged.
+        touch(&root.join("cv/CMakeLists.txt"));
+        for b in ["cv/build", "cv/build_ci", "cv/build-asan", "cv/out/release"] {
+            cache(b, &root.join("cv"));
+        }
+        // In-source build (cache in the source tree itself) → NOT flagged.
+        touch(&root.join("insrc/CMakeLists.txt"));
+        cache("insrc", &root.join("insrc"));
+        // A COPY of an in-source-built project: its cache still names the
+        // original, but the copy is a source tree itself → NOT flagged.
+        touch(&root.join("insrc-copy/CMakeLists.txt"));
+        cache("insrc-copy", &root.join("insrc"));
+        // Source deleted → nothing to rebuild from → NOT flagged.
+        cache("orphan/build", &root.join("gone"));
+        // A `build` next to CMakeLists.txt but with no cache → NOT flagged.
+        touch(&root.join("cv2/CMakeLists.txt"));
+        touch(&root.join("cv2/build/notes.txt"));
+        // Hand-written tooling merely NAMED build-* → NOT flagged.
+        touch(&root.join("web/package.json"));
+        touch(&root.join("web/build-pdf/gen.mjs"));
+        // Meson tree → flagged.
+        touch(&root.join("mes/meson.build"));
+        touch(&root.join("mes/builddir/meson-private/coredata.dat"));
+        fs::create_dir_all(root.join("mes/builddir/meson-info")).unwrap();
+        fs::write(
+            root.join("mes/builddir/meson-info/meson-info.json"),
+            format!(
+                r#"{{"directories":{{"source":"{}"}}}}"#,
+                root.join("mes").display()
+            ),
+        )
+        .unwrap();
+        // Lean: .lake next to a lakefile → flagged; without one → NOT.
+        touch(&root.join("proofs/lakefile.toml"));
+        touch(&root.join("proofs/.lake/build/lib/A.olean"));
+        touch(&root.join("stray/.lake/build/x"));
+        // graphify-out holding graph.json → flagged; without it → NOT.
+        touch(&root.join("p1/graphify-out/graph.json"));
+        touch(&root.join("p2/graphify-out/notes.md"));
+
+        let arts = scan(std::slice::from_ref(&root), &root, &CancelToken::new());
+        let kind_of = |rel: &str| {
+            arts.iter()
+                .find(|a| a.path == root.join(rel))
+                .map(|a| a.kind)
+        };
+        for b in ["cv/build", "cv/build_ci", "cv/build-asan", "cv/out/release"] {
+            assert_eq!(kind_of(b), Some("cmake-build"), "{b}");
+        }
+        assert_eq!(kind_of("mes/builddir"), Some("meson-build"));
+        assert_eq!(kind_of("proofs/.lake"), Some("lean-lake"));
+        assert_eq!(kind_of("p1/graphify-out"), Some("graphify-out"));
+        for never in [
+            "insrc",
+            "insrc-copy",
+            "orphan/build",
+            "cv2/build",
+            "web/build-pdf",
+            "stray/.lake",
+            "p2/graphify-out",
+        ] {
+            assert_eq!(kind_of(never), None, "{never} must not be flagged");
+        }
+        assert!(
+            !arts
+                .iter()
+                .any(|a| a.path.starts_with(root.join("cv/build/CMakeFiles"))),
+            "a build tree is reported once, not descended"
         );
     }
 }
