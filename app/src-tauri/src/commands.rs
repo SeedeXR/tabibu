@@ -256,7 +256,8 @@ pub fn strip_universal(path: String) -> Result<tabibu_universal::StripResult, St
 }
 
 /// Scan for rebuildable dev build artifacts (Rust `target`, `node_modules`,
-/// `dist`/`build`, CMake/Meson build trees, Lean `.lake`, `graphify-out`,
+/// `dist`/`build`, CMake/Meson/autotools/make build trees, PyInstaller `build`,
+/// Lean `.lake`, `graphify-out`,
 /// `__pycache__`, `.gradle`, `Pods`, `DerivedData`, …) under
 /// `root` (default: home = a global scan). Returned as reclaimable `DevCache`
 /// items (Trash action) so the existing `reclaim` flow moves them to the Trash;
