@@ -741,8 +741,10 @@ function fdaNotice() {
   return h("div", { class: "notice" }, icon("lock-keyhole"),
     h("div", { class: "body" },
       h("h3", {}, "Grant Full Disk Access once for complete results"),
-      h("p", {}, "macOS gates other apps' containers, Safari/Mail data, the Trash, and many caches behind Full Disk Access. This one toggle is the universal grant — Tabibu can't enable it for you (Apple security). Turn Tabibu on in System Settings → Privacy & Security → Full Disk Access, then Relaunch (macOS applies it only on restart)."),
-      h("p", { class: "dim", style: "font-size:11.5px;margin-top:6px" }, "Just updated Tabibu? macOS may treat the new build as a different app, so an existing grant can stop counting. If it still says limited after a relaunch, remove the Tabibu entry in that list with the “–” button and add Tabibu again."),
+      h("p", {}, "macOS gates the Trash, other apps' containers and caches, and Safari/Mail data behind Full Disk Access. Tabibu can't enable it for you (Apple security). Turn Tabibu on in System Settings → Privacy & Security → Full Disk Access, then Relaunch (macOS applies it only on restart)."),
+      // macOS 27.3 reworked this flow: warnings that steer users to Files & Folders,
+      // and a listed-but-off app is denied silently (no prompt any more).
+      h("p", { class: "dim", style: "font-size:11.5px;margin-top:6px" }, "On macOS 27.3 or later, adding an app shows a few warnings and suggests Files & Folders instead. Folder access only covers Desktop, Documents and Downloads — it can't reach the Trash or app caches — so continue to Full Disk Access. If Tabibu is already in the list but switched off, macOS now denies it without asking: switch it on. Still limited after a relaunch? Remove Tabibu with “–” and add it again."),
       h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
         h("button", { class: "primary", onClick: openFdaSettings }, "Open Privacy Settings"),
         h("button", { onClick: relaunchApp }, "Relaunch Tabibu"),
@@ -2953,7 +2955,7 @@ async function devArtifactsView() {
   setTitle("Build artifacts", []);
   const d = daState;
   if (d.phase === "idle") return setView(heroLanding("package", "Rebuildable build artifacts",
-    "Find build & dependency folders that regenerate from source — Rust target/, node_modules, dist/build, C/C++ build trees from CMake, Meson, autotools or plain make (build, build_*, asan…), PyInstaller build/, Lean .lake, graphify-out, __pycache__/.venv, .gradle, Pods, DerivedData, .terraform and more — across your home. Review, then move what you don't need to the Trash (reversible).",
+    "Find build & dependency folders that regenerate from source — Rust target/, node_modules, dist/build, C/C++ build trees from CMake, Meson, autotools, waf or plain make (build, build_*, asan…), PyInstaller build/, Lean .lake, graphify-out, __pycache__/.venv, .gradle, Pods, DerivedData, .terraform and more — across your home. Review, then move what you don't need to the Trash (reversible).",
     ["Scans your whole home", "Only flags dirs a project can rebuild", "You choose what to remove"],
     scanDevArtifacts));
   if (d.phase === "scanning") return setView(cancellableSpinner("Scanning for build artifacts…"));

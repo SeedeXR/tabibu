@@ -35,12 +35,16 @@ pub fn undo_dir() -> PathBuf {
 /// We try several gated paths and accept the FIRST that reads — crucially we do
 /// NOT treat a *missing* path as "denied" (reading only `~/Library/Safari`
 /// would make a user who never ran Safari look permission-less even with FDA
-/// granted). The per-user TCC store is listed first because it effectively
-/// always exists.
+/// granted). The Trash is listed first: every account has one and it is gated.
+/// (Up to macOS 26 the per-user TCC store led the list; macOS 27.3 removed
+/// `~/Library/Application Support/com.apple.TCC`, so it is no signal any more.)
+/// Folder-scoped grants (27.3's Files & Folders alternative to FDA) cover
+/// Desktop/Documents/Downloads only — none of these paths — so they correctly
+/// read as "no Full Disk Access": the Trash and other apps' caches stay shut.
 #[must_use]
 pub fn has_full_disk_access(home: &Path) -> bool {
     const GATED: &[&str] = &[
-        "Library/Application Support/com.apple.TCC/TCC.db", // always present, FDA-gated
+        ".Trash",
         "Library/Safari",
         "Library/Mail",
         "Library/Messages",
