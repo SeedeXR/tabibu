@@ -24,7 +24,7 @@ concurrency:
 jobs:
   build-deploy:
     name: build + deploy Pages
-    runs-on: macos-14
+    runs-on: macos-latest
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}

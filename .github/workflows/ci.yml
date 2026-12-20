@@ -15,7 +15,7 @@ defaults:
 jobs:
   version:
     name: version in sync with VERSION
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       # Root VERSION is the single source of truth; fail if any manifest drifted
@@ -24,7 +24,7 @@ jobs:
 
   fmt:
     name: rustfmt
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup component add rustfmt
@@ -33,7 +33,7 @@ jobs:
 
   clippy:
     name: clippy
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup component add clippy
@@ -45,7 +45,7 @@ jobs:
 
   test:
     name: cargo test
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -56,7 +56,7 @@ jobs:
 
   deny:
     name: cargo-deny
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       # cargo-deny is not installed on dev machines; CI is the enforcement
@@ -71,7 +71,7 @@ jobs:
 
   bench-smoke:
     name: bench smoke
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -89,7 +89,7 @@ jobs:
 
   app:
     name: tauri app build
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
