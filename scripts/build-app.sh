@@ -30,6 +30,41 @@ fi
 cd app
 [ -d node_modules ] || npm install   # Tauri CLI (frontend is static, no bundler)
 
+# A failed DMG step leaves tauri's read-write image (bundle/macos/rw.*.dmg)
+# mounted, and that stale mount makes the NEXT bundle_dmg.sh fail too. Detach
+# only those images — ones from this checkout's build folder.
+# detach_images PREFIX REGEX: detach every attached image whose path starts
+# with PREFIX and whose remainder matches REGEX (via its whole-disk device, so
+# the image itself detaches). A busy one is reported, never fatal.
+detach_images() {
+  hdiutil info | awk -v pre="$1" -v re="$2" '
+    /^image-path/ { img = $0; sub(/^image-path *: /, "", img)
+                    mine = index(img, pre) == 1 && substr(img, length(pre) + 1) ~ re }
+    mine && match($1, /^\/dev\/disk[0-9]+/) { print substr($1, RSTART, RLENGTH); mine = 0 }' |
+    while read -r dev; do
+      if hdiutil detach "$dev" -force >/dev/null 2>&1; then
+        echo "  (detached $dev)"
+      else
+        echo "  ⚠ couldn't detach $dev"
+      fi
+    done
+}
+detach_images "$ROOT/app/src-tauri/target/" '/rw\.[^/]*\.dmg$'
+
+IDENTITY="Tabibu Local Signing"
+has_identity() { security find-identity -v -p codesigning 2>/dev/null | grep -qF "$IDENTITY"; }
+# The designated requirement TCC keys Full Disk Access on: cert-based (stable
+# across builds) or a per-build cdhash (ad-hoc — every install loses the grant).
+stable_signed() { codesign -d -r- "$1" 2>&1 | grep -q "certificate leaf"; }
+# Let tauri sign with the stable identity BEFORE it bundles the DMG, so the .app
+# and the DMG's copy carry the SAME signature — an ad-hoc DMG app drops Full
+# Disk Access on install. A caller's own APPLE_SIGNING_IDENTITY (a Developer ID
+# release, docs/release.md) always wins. If the keychain won't unlock, tauri
+# signs ad-hoc and the verification below refuses the result.
+if [ -z "${APPLE_SIGNING_IDENTITY:-}" ] && has_identity && "$ROOT/scripts/dev-sign.sh" --unlock; then
+  export APPLE_SIGNING_IDENTITY="$IDENTITY"
+fi
+
 echo "▶ building Tabibu v$VER — $LABEL"
 # `${BUILD[@]+...}` so an empty array (--native) doesn't trip `set -u` on bash 3.2.
 # Fail-soft: `tauri build` bundles the .app BEFORE the DMG, and DMG bundling
@@ -62,8 +97,25 @@ fi
 if [ "$build_rc" -ne 0 ]; then
   echo "⚠ tauri build exited $build_rc (likely DMG bundling) — a fresh .app was produced; signing it and continuing."
 fi
-if [ -n "$APP" ] && security find-identity -v -p codesigning 2>/dev/null | grep -qF "Tabibu Local Signing"; then
-  "$ROOT/scripts/dev-sign.sh" "$APP" || true
+# A DMG this run didn't write (its bundling failed) is a stale, possibly ad-hoc
+# leftover — delete it rather than list or ship it.
+[ -d "$bundle/dmg" ] && find "$bundle/dmg" -maxdepth 1 -name '*.dmg' ! -newer "$ref" -delete
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || has_identity; then
+  # Verify, don't assume: an ad-hoc app (or DMG) silently costs the user their
+  # Full Disk Access grant on install, so that is a build failure, not a tip.
+  unlock_hint="(if the signing keychain won't unlock: ./scripts/dev-sign.sh --remove && ./scripts/dev-sign.sh, then grant Full Disk Access once more)"
+  stable_signed "$APP" || { echo "✗ $APP is not signed with a stable identity — refusing to ship it. $unlock_hint" >&2; exit 1; }
+  for dmg in "$bundle"/dmg/*.dmg; do
+    [ -f "$dmg" ] || continue
+    detach_images "$dmg" '^$'   # already open (Finder) → a read-only attach would fail
+    mnt="$(mktemp -d)"
+    if ! hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null 2>&1; then
+      rmdir "$mnt"; echo "✗ couldn't mount $(basename "$dmg") to verify its signature." >&2; exit 1
+    fi
+    ok=0; stable_signed "$mnt/$(basename "$APP")" && ok=1
+    hdiutil detach "$mnt" >/dev/null 2>&1 || true
+    [ "$ok" = 1 ] || { echo "✗ $(basename "$dmg") holds an ad-hoc app — installing from it would drop Full Disk Access. $unlock_hint" >&2; exit 1; }
+  done
   SIGNED=1
 fi
 

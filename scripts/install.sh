@@ -52,10 +52,13 @@ MANDIR="${MANDIR:-/usr/local/share/man/man1}"
 # ---- stable local signing (once) -----------------------------------------
 # Ensure the self-signed identity exists BEFORE the build, so build-app.sh signs
 # the app with it (giving a code identity that's constant across rebuilds, so a
-# Full Disk Access grant sticks). Skipped with --no-sign; failure is non-fatal
-# (falls back to ad-hoc).
+# Full Disk Access grant sticks). Skipped with --no-sign. If the identity can't
+# be CREATED, this falls back to an ad-hoc build. But if one EXISTS and can't
+# sign (e.g. its keychain password file is gone), the build stops with a fix
+# hint instead: silently installing an ad-hoc app would cost the user their
+# Full Disk Access grant — the exact bug this guards against.
 if [ "$SIGN" = 1 ]; then
-  ./scripts/dev-sign.sh || echo "  (couldn't set up local signing — continuing ad-hoc)"
+  ./scripts/dev-sign.sh || { echo "  (couldn't set up local signing — continuing ad-hoc)"; SIGN=0; }
 fi
 
 # ---- build ---------------------------------------------------------------
@@ -92,6 +95,12 @@ run_or_sudo() {
   sudo "$@"
 }
 
+# Never install an app that would silently lose the Full Disk Access grant.
+if [ "$SIGN" = 1 ] && ! codesign -d -r- "$APP" 2>&1 | grep -q "certificate leaf"; then
+  echo "✗ $APP is ad-hoc signed — installing it would drop Full Disk Access. Run ./scripts/dev-sign.sh, then retry." >&2
+  exit 1
+fi
+
 echo "▶ installing"
 # App → /Applications (replace any existing copy).
 run_or_sudo rm -rf "$APPDIR/$(basename "$APP")"
@@ -111,8 +120,8 @@ echo "  ✓ $MANDIR/tabibu.1"
 echo
 echo "Done. Try:  tabibu doctor    ·    man tabibu    ·    open -a Tabibu"
 echo "(First launch: right-click → Open.)"
-if [ "$SIGN" = 1 ]; then
-  echo "Signed with your local identity — grant Full Disk Access once and it survives rebuilds."
+if codesign -d -r- "$APPDIR/$(basename "$APP")" 2>&1 | grep -q "certificate leaf"; then
+  echo "Signed with your local identity (verified) — grant Full Disk Access once and it survives rebuilds."
 else
   echo "Ad-hoc build (--no-sign): Full Disk Access won't persist across rebuilds."
 fi
