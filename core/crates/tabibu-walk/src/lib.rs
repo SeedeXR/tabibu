@@ -77,6 +77,10 @@ pub struct DirNode {
     /// children. 0 for a file. Powers the "N items" counts in the UI and the
     /// removal summary. Aggregated like `size_bytes`, independent of pruning.
     pub count: u64,
+    /// Last modification time of this entry itself (Unix seconds), as Finder's
+    /// "Date Modified" shows it: for a directory that is the directory's own
+    /// mtime, not the newest file inside. `None` if the platform can't say.
+    pub modified: Option<u64>,
     /// `true` if this node is a directory.
     pub is_dir: bool,
     /// Child nodes, sorted by `alloc_bytes` (physical) descending — the order
@@ -158,6 +162,7 @@ pub fn size_tree_ex(
             path: root.to_path_buf(),
             size_bytes: meta.len(),
             alloc_bytes: alloc_of(&meta),
+            modified: mtime_of(&meta),
             count: 0,
             is_dir: false,
             children: Vec::new(),
@@ -172,7 +177,7 @@ pub fn size_tree_ex(
     })?;
     build_children(
         root.to_path_buf(),
-        alloc_of(&meta),
+        &meta,
         entries,
         0,
         max_depth,
@@ -207,6 +212,12 @@ fn alloc_of(meta: &Metadata) -> u64 {
     meta.len()
 }
 
+/// Modification time in Unix seconds (`None` if unsupported or pre-1970).
+fn mtime_of(meta: &Metadata) -> Option<u64> {
+    let t = meta.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+}
+
 /// Reads a directory, returning the path and `symlink_metadata` of each
 /// entry. Entries whose metadata cannot be read are skipped; an error is
 /// returned only if the directory itself cannot be opened.
@@ -230,12 +241,13 @@ fn read_entries(
 }
 
 /// Builds the [`DirNode`] for a directory at `depth` whose entries have
-/// already been read. `own_alloc` is the directory inode's own allocated bytes
-/// (so `alloc_bytes` counts the directory itself, like `du`, not just its
-/// contents). Children are processed in parallel.
+/// already been read. `own` is the directory's own metadata: its inode's
+/// allocated bytes count toward `alloc_bytes` (like `du`, not just its
+/// contents) and its mtime is the node's `modified`. Children are processed
+/// in parallel.
 fn build_children(
     path: PathBuf,
-    own_alloc: u64,
+    own: &Metadata,
     entries: Vec<(PathBuf, Metadata)>,
     depth: usize,
     max_depth: Option<usize>,
@@ -246,19 +258,13 @@ fn build_children(
         .into_par_iter()
         .map(|(child_path, meta)| {
             if meta.is_dir() {
-                build_dir(
-                    child_path,
-                    alloc_of(&meta),
-                    depth + 1,
-                    max_depth,
-                    cancel,
-                    exclude,
-                )
+                build_dir(child_path, &meta, depth + 1, max_depth, cancel, exclude)
             } else {
                 Ok(DirNode {
                     path: child_path,
                     size_bytes: meta.len(),
                     alloc_bytes: alloc_of(&meta),
+                    modified: mtime_of(&meta),
                     count: 0,
                     is_dir: false,
                     children: Vec::new(),
@@ -267,7 +273,7 @@ fn build_children(
         })
         .collect::<Result<Vec<_>, WalkError>>()?;
     let size_bytes = children.iter().map(|c| c.size_bytes).sum();
-    let alloc_bytes = own_alloc + children.iter().map(|c| c.alloc_bytes).sum::<u64>();
+    let alloc_bytes = alloc_of(own) + children.iter().map(|c| c.alloc_bytes).sum::<u64>();
     // Every child is one entry; each adds its own subtree's entries too. Summed
     // before any `max_depth` pruning so the count reflects the whole subtree.
     let count = children.len() as u64 + children.iter().map(|c| c.count).sum::<u64>();
@@ -287,6 +293,7 @@ fn build_children(
         path,
         size_bytes,
         alloc_bytes,
+        modified: mtime_of(own),
         count,
         is_dir: true,
         children,
@@ -294,11 +301,11 @@ fn build_children(
 }
 
 /// Recursive worker for [`size_tree`] below the root: unreadable
-/// directories yield an empty node instead of an error. `own_alloc` is this
-/// directory inode's own allocated bytes, forwarded to [`build_children`].
+/// directories yield an empty node instead of an error. `own` is this
+/// directory's own metadata, forwarded to [`build_children`].
 fn build_dir(
     path: PathBuf,
-    own_alloc: u64,
+    own: &Metadata,
     depth: usize,
     max_depth: Option<usize>,
     cancel: &CancelToken,
@@ -308,7 +315,7 @@ fn build_dir(
         return Err(WalkError::Cancelled);
     }
     let entries = read_entries(&path, exclude).unwrap_or_default();
-    build_children(path, own_alloc, entries, depth, max_depth, cancel, exclude)
+    build_children(path, own, entries, depth, max_depth, cancel, exclude)
 }
 
 #[cfg(test)]
@@ -370,6 +377,12 @@ mod tests {
         assert_eq!(node.count, 4);
         let sub_node = node.children.iter().find(|c| c.is_dir).unwrap();
         assert_eq!(sub_node.count, 2);
+        // Every node carries its own mtime — what the space view's tooltip shows.
+        let want = |p: &Path| mtime_of(&fs::symlink_metadata(p).unwrap());
+        assert!(node.modified.is_some());
+        assert_eq!(sub_node.modified, want(&sub));
+        let top = node.children.iter().find(|c| !c.is_dir).unwrap();
+        assert_eq!(top.modified, want(&dir.path().join("top.bin")));
     }
 
     #[test]
@@ -386,6 +399,7 @@ mod tests {
             path: PathBuf::from("/tmp/x"),
             size_bytes: 7,
             alloc_bytes: 4096,
+            modified: Some(1_700_000_000),
             count: 0,
             is_dir: true,
             children: Vec::new(),
@@ -395,5 +409,6 @@ mod tests {
         assert!(json.contains("\"alloc_bytes\":4096"));
         assert!(json.contains("\"count\":0"));
         assert!(json.contains("\"is_dir\":true"));
+        assert!(json.contains("\"modified\":1700000000"));
     }
 }

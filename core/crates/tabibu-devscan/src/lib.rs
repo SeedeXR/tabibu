@@ -5,16 +5,18 @@
 //! Rust `target/`, Node `node_modules/`, Python `__pycache__`/`.venv`,
 //! Gradle/Java `build`/`.gradle`, Xcode `DerivedData`, CocoaPods `Pods/`,
 //! Flutter `.dart_tool/`, Terraform `.terraform/`, Lean `.lake/`, graphify
-//! `graphify-out/`, and C/C++ CMake/Meson build trees (`build`, `build_*`,
-//! `build-asan`, … — any name), and so on.
+//! `graphify-out/`, PyInstaller `build/`, and C/C++ build trees from CMake,
+//! Meson, autotools or plain make (`build`, `build_*`, `build-asan`, `obj`, … —
+//! any name), and so on.
 //!
 //! Safety invariant: a directory is only flagged when it is unambiguously an
 //! artifact (e.g. `node_modules`), its parent holds a matching project manifest
 //! (e.g. `target/` next to `Cargo.toml`), and/or its own contents prove what it
 //! is (`.venv` holds `pyvenv.cfg`) — so we never flag a hand-authored folder
 //! that merely happens to be named `build` or `dist`. C/C++ build trees are
-//! matched by content alone: a `CMakeCache.txt` / Meson `meson-info.json` that
-//! names a DIFFERENT, still-existing source tree (so it can be regenerated).
+//! matched by content alone: a `CMakeCache.txt` / Meson `meson-info.json` /
+//! autotools `config.status` naming a DIFFERENT, still-existing source tree, or
+//! pure Makefile output whose every object's source is still in the project.
 //! Recognized artifact dirs are NOT descended into (their contents are counted
 //! once, as a unit). Symlinks are never followed.
 
@@ -292,37 +294,93 @@ fn rule_for(name: &str, parent: &Path) -> Option<&'static Rule> {
     })
 }
 
+/// A build tree proven regenerable by its CONTENT, whatever it is named:
+/// CMake / Meson / autotools out-of-source trees ([`recorded_build`]), plain
+/// Makefile output ([`make_build`]) and PyInstaller work dirs. `makefile` is the
+/// PARENT's Makefile (parsed once per directory) and `specs` the parent's
+/// `*.spec` stems — both from the listing the walk already read.
+fn verified_build(
+    dir: &Path,
+    name: &str,
+    makefile: Option<&Makefile>,
+    specs: &[String],
+) -> Option<(&'static str, &'static str)> {
+    if let Some(hit) = recorded_build(dir) {
+        return Some(hit);
+    }
+    if name == "build" && !specs.is_empty() && pyinstaller_build(dir, specs) {
+        return Some(("pyinstaller-build", "pyinstaller <app>.spec"));
+    }
+    makefile
+        .is_some_and(|mk| make_build(dir, name, mk))
+        .then_some(("make-build", "make"))
+}
+
+/// PyInstaller's default workpath: `build/<app>/Analysis-00.toc` beside
+/// `<app>.spec`. Every entry of `build/` must be such a work dir (Finder's
+/// `.DS_Store` aside) — anything else kept there is not PyInstaller's.
+fn pyinstaller_build(dir: &Path, specs: &[String]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.into_iter().all(|e| {
+        e.is_ok_and(|e| {
+            let n = e.file_name();
+            n == ".DS_Store"
+                || (specs.iter().any(|s| n == s.as_str())
+                    && e.path().join("Analysis-00.toc").is_file())
+        })
+    })
+}
+
 /// A C/C++ out-of-source build tree, whatever it is named (`build`, `build_ci`,
-/// `build-asan`, `cmake-build-debug`, `out/release`, …). Recognized by CONTENT
-/// only, and only when regenerable: the tree's own record of its source dir
-/// (CMake's `CMAKE_HOME_DIRECTORY`, Meson's `directories.source`) must name a
-/// DIFFERENT directory that still holds the project file, and the tree must not
-/// hold a project file itself. An in-source build (the cache sits in the source
-/// tree), a COPY of such a project (`cp -r proj proj-v2` — its cache still names
-/// `proj`), a build dir that contains its own source, or one whose source is gone
-/// is never flagged — deleting those would lose source or leave nothing to
-/// rebuild from.
-fn native_build(dir: &Path) -> Option<(&'static str, &'static str)> {
-    let (kind, rebuild, project_file, src) =
+/// `build-asan`, `cmake-build-debug`, `out/release`, `~/builds/x`, …).
+/// Recognized by CONTENT only, and only when regenerable: the tree's own record
+/// of its source dir (CMake's `CMAKE_HOME_DIRECTORY`, Meson's
+/// `directories.source`, autotools' `srcdir` in `config.status`) must name a
+/// DIFFERENT, still-existing directory holding the project file; the tree must
+/// not hold a project file itself; and it must be a dedicated build dir
+/// ([`dedicated_build_dir`]). An in-source build, a COPY of such a project
+/// (`cp -r proj proj-v2` — its cache still names `proj`), a build dir that
+/// contains its own source, or one whose source is gone is never flagged —
+/// deleting those would lose source or leave nothing to rebuild from.
+fn recorded_build(dir: &Path) -> Option<(&'static str, &'static str)> {
+    let (kind, rebuild, project_file, marker, src) =
         if let Ok(cache) = std::fs::read_to_string(dir.join("CMakeCache.txt")) {
             let src = cache
                 .lines()
                 .find_map(|l| l.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))?;
+            let src = PathBuf::from(src);
             (
                 "cmake-build",
                 "re-run cmake, then build",
                 "CMakeLists.txt",
-                PathBuf::from(src),
+                "CMakeFiles",
+                src,
+            )
+        } else if let Ok(status) = std::fs::read_to_string(dir.join("config.status")) {
+            // `srcdir='..'` — relative to the build dir (absolute if configured so).
+            let src = status
+                .lines()
+                .find_map(|l| l.strip_prefix("srcdir='")?.strip_suffix('\''))?;
+            let src = dir.join(src);
+            (
+                "autotools-build",
+                "re-run configure, then make",
+                "configure",
+                "config.log",
+                src,
             )
         } else {
             let info = std::fs::read(dir.join("meson-info/meson-info.json")).ok()?;
             let info: serde_json::Value = serde_json::from_slice(&info).ok()?;
-            let src = info["directories"]["source"].as_str()?;
+            let src = PathBuf::from(info["directories"]["source"].as_str()?);
             (
                 "meson-build",
                 "meson setup, then build",
                 "meson.build",
-                PathBuf::from(src),
+                "meson-private",
+                src,
             )
         };
     // Resolve both sides (the cache records real paths; the walk's are lexical).
@@ -332,8 +390,222 @@ fn native_build(dir: &Path) -> Option<(&'static str, &'static str)> {
     );
     let regenerable = !src.starts_with(&dir)
         && src.join(project_file).is_file()
-        && !dir.join(project_file).exists();
+        && !dir.join(project_file).exists()
+        && dedicated_build_dir(&dir, marker);
     regenerable.then_some((kind, rebuild))
+}
+
+/// The dir holds only what configure and the build made: nothing at its top
+/// level is older than `marker` (CMakeFiles / meson-private / config.log —
+/// created by the FIRST configure and never recreated), dotfiles such as a
+/// tracked `.gitkeep` aside, and no source file sits at its top level. A
+/// populated folder someone ran configure in (`cd ~/Documents &&
+/// ../src/proj/configure`), or a source dir configured in place, fails —
+/// trashing it as a "build" would take everything else in it. Without birth
+/// times nothing can be vouched for, so the check fails closed.
+fn dedicated_build_dir(dir: &Path, marker: &str) -> bool {
+    let born = |p: &Path| std::fs::symlink_metadata(p).and_then(|m| m.created()).ok();
+    let (Some(made), Ok(entries)) = (born(&dir.join(marker)), std::fs::read_dir(dir)) else {
+        return false;
+    };
+    let slack = std::time::Duration::from_secs(60);
+    entries.into_iter().all(|e| {
+        e.is_ok_and(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let source = e.file_type().is_ok_and(|t| t.is_file())
+                && Path::new(&*name)
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| COMPILED.contains(&x));
+            name.starts_with('.') || (!source && born(&e.path()).is_some_and(|b| b + slack >= made))
+        })
+    })
+}
+
+const MAKEFILES: &[&str] = &["Makefile", "makefile", "GNUmakefile"];
+/// Sources a compiler turns into objects.
+const COMPILED: &[&str] = &[
+    "c", "cc", "cpp", "cxx", "c++", "m", "mm", "s", "S", "asm", "f", "f90",
+];
+/// Most entries a Make check will read before refusing to vouch for a tree.
+const MAKE_BUDGET: usize = 200_000;
+
+/// Just enough of a Makefile to tie a directory's files to it: every value each
+/// variable is given (`BUILD ?= build`, and `BUILD=build-asan` in a recipe or
+/// on a line), and every rule's targets and normal prerequisites.
+// ponytail: no conditionals, includes, functions or multi-level `$(V)` chains —
+// a Makefile that needs them just doesn't vouch for anything (fails closed).
+struct Makefile {
+    vars: std::collections::HashMap<String, Vec<String>>,
+    rules: Vec<(Vec<String>, Vec<String>)>,
+}
+
+impl Makefile {
+    fn parse(text: &str) -> Self {
+        let ident =
+            |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let mut vars = std::collections::HashMap::<String, Vec<String>>::new();
+        let mut rules = Vec::new();
+        for line in text.lines() {
+            let mut set = |n: &str, v: &str| vars.entry(n.into()).or_default().push(v.into());
+            for (n, v) in line.split_whitespace().filter_map(|t| t.split_once('=')) {
+                if ident(n) && !v.is_empty() {
+                    set(n, v); // `BUILD=x` — a recipe's `$(MAKE) BUILD=x` or `make BUILD=x`
+                }
+            }
+            if line.starts_with('\t') {
+                continue; // recipe
+            }
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                // `override BUILD ?= build`, `OBJ := obj`, `X = y`
+                let lhs = lhs.trim_end_matches(['?', ':', '+', '!']).trim_end();
+                let lhs = lhs.rsplit(' ').next().unwrap_or(lhs);
+                if ident(lhs) {
+                    if let Some(v) = rhs.split_whitespace().next() {
+                        set(lhs, v);
+                    }
+                    continue;
+                }
+            }
+            if let Some((targets, prereqs)) = line.split_once(':') {
+                let prereqs = prereqs.split('|').next().unwrap_or(""); // drop order-only
+                let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+                rules.push((words(targets), words(prereqs)));
+            }
+        }
+        Self { vars, rules }
+    }
+
+    /// Every way `s` expands, each `$(V)` / `${V}` replaced by each value V is
+    /// given. An unknown variable expands to nothing (vouches for nothing).
+    fn expand(&self, s: &str, depth: u8) -> Vec<String> {
+        let Some(i) = s.find("$(").or_else(|| s.find("${")) else {
+            return vec![s.to_owned()];
+        };
+        let close = if s[i + 1..].starts_with('(') {
+            ')'
+        } else {
+            '}'
+        };
+        let (Some(j), true) = (s[i..].find(close).map(|j| i + j), depth < 4) else {
+            return Vec::new();
+        };
+        let values = self.vars.get(&s[i + 2..j]).map_or(&[][..], Vec::as_slice);
+        values
+            .iter()
+            .flat_map(|v| self.expand(&format!("{}{v}{}", &s[..i], &s[j + 1..]), depth + 1))
+            .collect()
+    }
+
+    /// Rules whose target lands in the dir named `dir_name`, as (target path
+    /// inside it, prerequisites): `$(BUILD)/%.o: src/%.c` → (`%.o`, [`src/%.c`]).
+    /// `build-asan`/`build_debug` count as variants of a `build` output dir
+    /// (made by `make BUILD=build-asan`).
+    fn targets_in<'a>(&'a self, dir_name: &str) -> Vec<(String, &'a [String])> {
+        let mut out = Vec::new();
+        for (targets, prereqs) in &self.rules {
+            for t in targets.iter().flat_map(|t| self.expand(t, 0)) {
+                let Some((first, rest)) = t.split_once('/') else {
+                    continue;
+                };
+                let variant = dir_name
+                    .strip_prefix(first)
+                    .is_some_and(|r| r.is_empty() || r.starts_with(['-', '_', '.']));
+                if variant && !first.is_empty() {
+                    out.push((rest.to_owned(), prereqs.as_slice()));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Plain Makefile output: EVERY file in the dir is something the parent's
+/// Makefile makes there — an object its pattern rule compiles from a source
+/// that exists (`$(BUILD)/%.o: src/%.c` + `src/util.c` → `build/util.o`), an
+/// explicit target (`$(BUILD)/hello`, `libfoo.a`), a compiler sidecar of a made
+/// object (`util.d`, `.gcda`, `.gcno`), or debug info of a made target
+/// (`hello.dSYM/…`) — and at least one object was compiled. Anything else (a
+/// vendored `libssl.a`, a script, notes) refuses the whole dir.
+fn make_build(dir: &Path, name: &str, mk: &Makefile) -> bool {
+    let Some(project) = dir.parent() else {
+        return false;
+    };
+    let rules = mk.targets_in(name);
+    // Cheap gate before reading the tree: a dir no pattern rule compiles into
+    // (`src/`, `.git/`, `node_modules/` beside the Makefile) is never walked.
+    if !rules.iter().any(|(t, _)| t.contains('%')) {
+        return false;
+    }
+    // `Some(true)` = compiled from a source, `Some(false)` = an explicit target.
+    let made = |rel: &str| -> Option<bool> {
+        rules
+            .iter()
+            .find_map(|(target, prereqs)| match target.split_once('%') {
+                None => (target == rel).then_some(false),
+                Some((pre, suf)) => {
+                    let stem = rel.strip_prefix(pre)?.strip_suffix(suf)?;
+                    let has_source = prereqs.iter().filter(|p| p.contains('%')).any(|p| {
+                        mk.expand(p, 0)
+                            .iter()
+                            .any(|p| project.join(p.replace('%', stem)).is_file())
+                    });
+                    (!stem.is_empty() && has_source).then_some(true)
+                }
+            })
+    };
+    let (mut compiled, mut foreign) = (0, false);
+    let mut budget = MAKE_BUDGET;
+    let complete = each_file(dir, &mut budget, &mut |p| {
+        let Some(rel) = p.strip_prefix(dir).ok().and_then(Path::to_str) else {
+            foreign = true;
+            return;
+        };
+        let sidecar_of = |ext: &str| {
+            rel.strip_suffix(ext)
+                .is_some_and(|base| made(&format!("{base}.o")) == Some(true))
+        };
+        let ok = if p.file_name().is_some_and(|n| n == ".DS_Store") {
+            true
+        } else if let Some((bundle, _)) = rel.split_once(".dSYM/") {
+            made(bundle).is_some()
+        } else if let Some(from_source) = made(rel) {
+            compiled += usize::from(from_source);
+            true
+        } else {
+            [".d", ".gcda", ".gcno"].iter().any(|e| sidecar_of(e))
+        };
+        foreign |= !ok;
+    });
+    complete && !foreign && compiled > 0
+}
+
+/// Calls `f` on every regular file under `dir`, never following symlinks.
+/// `false` if anything could not be read (an unread file can't be vouched for)
+/// or once `budget` entries have been seen — too big to vouch for.
+fn each_file(dir: &Path, budget: &mut usize, f: &mut dyn FnMut(&Path)) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Some(left) = budget.checked_sub(1) else {
+            return false;
+        };
+        *budget = left;
+        let Ok(entry) = entry else { return false };
+        let (path, Ok(ft)) = (entry.path(), entry.file_type()) else {
+            return false;
+        };
+        if ft.is_dir() {
+            if !each_file(&path, budget, f) {
+                return false;
+            }
+        } else if ft.is_file() {
+            f(&path);
+        }
+    }
+    true
 }
 
 fn walk(dir: &Path, home: &Path, cancel: &CancelToken, out: &mut Vec<DevArtifact>) {
@@ -343,7 +615,25 @@ fn walk(dir: &Path, home: &Path, cancel: &CancelToken, out: &mut Vec<DevArtifact
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let entries: Vec<_> = entries.flatten().collect();
+    // This dir's Makefile and *.spec stems, for judging its children (see
+    // `verified_build`) — taken from the listing, so no extra opens.
+    let file_named = |n: &str| entries.iter().find(|e| e.file_name() == n);
+    let makefile = MAKEFILES
+        .iter()
+        .find_map(|m| file_named(m))
+        .and_then(|e| std::fs::read_to_string(e.path()).ok())
+        .map(|text| Makefile::parse(&text));
+    let specs: Vec<String> = entries
+        .iter()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(".spec")
+                .map(str::to_owned)
+        })
+        .collect();
+    for entry in entries {
         if cancel.is_cancelled() {
             return;
         }
@@ -363,7 +653,8 @@ fn walk(dir: &Path, home: &Path, cancel: &CancelToken, out: &mut Vec<DevArtifact
             // Info.plist check keeps a source repo merely NAMED `todo.app` scanned.
             continue;
         }
-        let hit = native_build(&path).or_else(|| rule_for(&name, dir).map(|r| (r.kind, r.rebuild)));
+        let hit = verified_build(&path, &name, makefile.as_ref(), &specs)
+            .or_else(|| rule_for(&name, dir).map(|r| (r.kind, r.rebuild)));
         if let Some((kind, rebuild)) = hit {
             // Physical (allocated) bytes, like the rest of the app — the
             // logical length overstates what trashing actually frees.
@@ -562,6 +853,15 @@ mod tests {
         cache("insrc-copy", &root.join("insrc"));
         // Source deleted → nothing to rebuild from → NOT flagged.
         cache("orphan/build", &root.join("gone"));
+        // A populated folder outside the source tree someone ran cmake in → NOT.
+        touch(&root.join("papers/thesis.docx"));
+        age(&root.join("papers/thesis.docx")); // it was there long before cmake
+        cache("papers", &root.join("cv"));
+        // A dedicated build dir OUTSIDE the source tree (`cmake -S cv -B
+        // builds/cv`) → flagged; an old tracked `.gitkeep` doesn't change that.
+        cache("builds/cv", &root.join("cv"));
+        touch(&root.join("cv/build/.gitkeep"));
+        age(&root.join("cv/build/.gitkeep"));
         // A `build` next to CMakeLists.txt but with no cache → NOT flagged.
         touch(&root.join("cv2/CMakeLists.txt"));
         touch(&root.join("cv2/build/notes.txt"));
@@ -594,7 +894,13 @@ mod tests {
                 .find(|a| a.path == root.join(rel))
                 .map(|a| a.kind)
         };
-        for b in ["cv/build", "cv/build_ci", "cv/build-asan", "cv/out/release"] {
+        for b in [
+            "cv/build",
+            "cv/build_ci",
+            "cv/build-asan",
+            "cv/out/release",
+            "builds/cv",
+        ] {
             assert_eq!(kind_of(b), Some("cmake-build"), "{b}");
         }
         assert_eq!(kind_of("mes/builddir"), Some("meson-build"));
@@ -603,6 +909,7 @@ mod tests {
         for never in [
             "insrc",
             "insrc-copy",
+            "papers",
             "orphan/build",
             "cv2/build",
             "web/build-pdf",
@@ -617,5 +924,164 @@ mod tests {
                 .any(|a| a.path.starts_with(root.join("cv/build/CMakeFiles"))),
             "a build tree is reported once, not descended"
         );
+    }
+
+    /// Back-date a file: on APFS an mtime earlier than the birth time moves the
+    /// birth time back too — how a file that predates configure looks.
+    fn age(p: &Path) {
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    #[test]
+    fn make_autotools_and_pyinstaller_builds_need_their_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let w = |rel: &str, body: &str| {
+            fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            fs::write(root.join(rel), body).unwrap();
+        };
+        // Plain Make: every file is something the Makefile makes in build/ —
+        // objects its pattern rules compile from existing sources (both `%.o`
+        // and `%.cpp.o` naming), the linked target, and a compiler sidecar.
+        w(
+            "mk/Makefile",
+            "BUILD ?= build\n$(BUILD)/hello: $(OBJS)\n$(BUILD)/%.o: src/%.c | $(BUILD)\n\
+             $(BUILD)/%.cpp.o: src/%.cpp\n",
+        );
+        w("mk/src/main.c", "");
+        w("mk/src/util.cpp", "");
+        for f in [
+            "main.o",
+            "util.cpp.o",
+            "main.d",
+            "util.cpp.d",
+            "hello",
+            "hello.dSYM/Contents/Info.plist",
+        ] {
+            w(&format!("mk/build/{f}"), "");
+        }
+        // The same project's ASan tree from `make BUILD=build-asan`.
+        w("mk/build-asan/main.o", "");
+        w("mk/build-asan/hello", "");
+        // A sibling-named variant via a variable assigned in a recipe.
+        w(
+            "mk2/Makefile",
+            "OBJ = obj\n$(OBJ)/%.o: %.c\nrel:\n\t$(MAKE) OBJ=out-release\n",
+        );
+        w("mk2/main.c", "");
+        w("mk2/out-release/main.o", "");
+        // Traps — none may be flagged:
+        // a vendored lib/ of prebuilt objects: nothing compiles into lib/, even
+        // with an unrelated rule elsewhere and a same-named source around;
+        w(
+            "v/Makefile",
+            "OBJ := obj\nLIBS := lib/crypto.o\n$(OBJ)/%.o: src/%.c\n",
+        );
+        w("v/src/crypto.c", "");
+        w("v/lib/crypto.o", "");
+        // a real output dir that ALSO holds a vendored library (not a target);
+        w("vl/Makefile", "build/%.o: %.c\n");
+        w("vl/main.c", "");
+        w("vl/build/main.o", "");
+        w("vl/build/libssl.a", "");
+        // …a hand-written script (executable, but nothing makes it);
+        w("sc/Makefile", "out/%.o: %.c\n");
+        w("sc/a.c", "");
+        w("sc/out/a.o", "");
+        w("sc/out/publish", "#!/bin/sh\n");
+        fs::set_permissions(
+            root.join("sc/out/publish"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        // …data or notes;
+        w("h/Makefile", "OUT = out\n$(OUT)/%.o: %.c\n");
+        w("h/a.c", "");
+        w("h/out/a.o", "");
+        w("h/out/data.csv", "");
+        // …an object whose source is gone (make can't recreate it);
+        w("g/Makefile", "out/%.o: %.c\n");
+        w("g/out/lost.o", "");
+        // …an unreadable subdir: what can't be read can't be vouched for;
+        w("u/Makefile", "out/%.o: %.c\n");
+        w("u/a.c", "");
+        w("u/out/a.o", "");
+        w("u/out/private/notes.md", "");
+        let perms = |rel: &str, mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(root.join(rel), mode).unwrap();
+        };
+        perms("u/out/private", 0o000);
+        // …an object dir no rule compiles into.
+        w("n/Makefile", "all:\n");
+        w("n/a.c", "");
+        w("n/obj/a.o", "");
+        // Autotools, configured out of tree (srcdir='..') → flagged; in-tree
+        // (srcdir='.') → the source dir itself, never.
+        w("at/configure", "");
+        w("at/_build/config.log", "");
+        w("at/_build/config.status", "ac_pwd='x'\nsrcdir='..'\n");
+        w("at/_build/main.o", "");
+        w("intree/configure", "");
+        w("intree/sub/config.log", "");
+        w("intree/sub/config.status", "srcdir='.'\n");
+        // A populated folder configured from elsewhere (`cd notes &&
+        // ../at/configure`): its files predate configure → never.
+        w("notes/thesis.docx", "");
+        age(&root.join("notes/thesis.docx"));
+        w("notes/config.log", "");
+        w("notes/config.status", "srcdir='../at'\n");
+        // A source dir configured in place of a build dir, all the same day
+        // (`cd at2/src && ../configure`): top-level sources → never.
+        w("at2/configure", "");
+        w("at2/src/main.c", "");
+        w("at2/src/config.log", "");
+        w("at2/src/config.status", "srcdir='..'\n");
+        // PyInstaller: build/<app>/Analysis-00.toc next to <app>.spec → flagged;
+        // a build/ beside a .spec without the work dir → not.
+        w("py/app.spec", "");
+        w("py/build/app/Analysis-00.toc", "");
+        w("py2/app.spec", "");
+        w("py2/build/keep.txt", "");
+        // …or with other things kept in build/ beside the work dir → not.
+        w("py3/app.spec", "");
+        w("py3/build/app/Analysis-00.toc", "");
+        w("py3/build/release-notes.md", "");
+
+        let arts = scan(std::slice::from_ref(&root), &root, &CancelToken::new());
+        perms("u/out/private", 0o755); // so the tempdir can be cleaned up
+        let kind_of = |rel: &str| {
+            arts.iter()
+                .find(|a| a.path == root.join(rel))
+                .map(|a| a.kind)
+        };
+        assert_eq!(kind_of("mk/build"), Some("make-build"));
+        assert_eq!(kind_of("mk/build-asan"), Some("make-build"));
+        assert_eq!(kind_of("mk2/out-release"), Some("make-build"));
+        assert_eq!(kind_of("at/_build"), Some("autotools-build"));
+        assert_eq!(kind_of("py/build"), Some("pyinstaller-build"));
+        for never in [
+            "v/lib",
+            "vl/build",
+            "sc/out",
+            "h/out",
+            "g/out",
+            "u/out",
+            "n/obj",
+            "intree",
+            "intree/sub",
+            "notes",
+            "at2/src",
+            "py2/build",
+            "py3/build",
+        ] {
+            assert_eq!(kind_of(never), None, "{never} must not be flagged");
+        }
     }
 }
