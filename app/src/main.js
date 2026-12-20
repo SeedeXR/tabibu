@@ -255,7 +255,7 @@ function setView(node) {
   const kept = old && { name: old.dataset.keepScroll, top: old.scrollTop };
   v.innerHTML = "";
   v.append(node);
-  const list = kept && v.querySelector(`[data-keep-scroll="${kept.name}"]`);
+  const list = kept && v.querySelector(`[data-keep-scroll="${CSS.escape(kept.name)}"]`);
   if (list) list.scrollTop = kept.top;
 }
 
@@ -971,19 +971,20 @@ function treemap(node) {
 }
 
 // =====================================================================
-// Space Analyzer — nested disk explorer with reversible removal
+// Space Analyzer — bubble map + drill-down list, with reversible removal
 // =====================================================================
-// A fully expandable tree rooted at the WHOLE DISK ("/"): open any folder in
-// place to see what's nested inside, and move what you pick to the Trash
-// (reversible). Every folder and file is viewable, and user data is removable by
-// explicit choice, to match a dedicated disk-space tool. Sizes are real on-disk
-// usage (alloc_bytes, du-style), never inflated logical size. The backend
+// Rooted at the WHOLE DISK ("/"). One folder at a time: its contents as a list
+// on the left and as circle-packed bubbles on the right (area ∝ on-disk size).
+// Click a folder (row or bubble) to drill in; back/forward + breadcrumb to move
+// around. Tick anything to move it to the Trash (reversible). Sizes are real
+// on-disk usage (alloc_bytes, du-style), never inflated logical size. The backend
 // `reclaim` always routes through the Trash and REFUSES system paths and anything
 // that contains one (/System, /usr, /Library, /Users, ~/Library…) — those ARE
 // reachable from a "/" walk, so that refusal is the real guard, not the UI.
-// `gen` counts scans: an async result (scan or lazy expand) that started under an
-// older generation is stale and must not touch the current tree's state.
-const spaceState = { phase: "idle", root: null, expanded: new Set(), sel: new Map(), error: null, report: null, freedBytes: 0, gen: 0 };
+// `trail` is the open folder's node chain (root → cwd); `back`/`fwd` hold earlier
+// trails. `gen` counts scans: an async result (scan or lazy load) that started
+// under an older generation is stale and must not touch the current tree's state.
+const spaceState = { phase: "idle", root: null, trail: [], back: [], fwd: [], sel: new Map(), error: null, report: null, freedBytes: 0, gen: 0, disk: null };
 // Physical (on-disk) size of a node — the du-style number. Falls back to logical
 // only if an older payload lacks alloc_bytes. The whole view sizes/sorts on this.
 const szOf = (n) => Number(n.alloc_bytes ?? n.size_bytes) || 0;
@@ -991,14 +992,15 @@ const szOf = (n) => Number(n.alloc_bytes ?? n.size_bytes) || 0;
 // synthetic mounts itself (tabibu_walk::macos_disk_excludes), so a "/" scan shows
 // real usage without double-counting the data volume.
 const DISK_ROOT = "/";
+const nodeName = (n) => n.path === "/" ? "Macintosh HD" : (n.path.split("/").pop() || n.path);
 
 function spaceView() {
   setTitle("Space Analyzer", []);
   const s = spaceState;
   if (s.phase === "idle") {
     return setView(heroLanding("folder-search", "Space Analyzer",
-      "See exactly what's filling your disk. Open any folder in place to see what's nested inside, then move whatever you don't need to the Trash (reversible). Sizes are real on-disk usage, not inflated logical size.",
-      ["Nested, expand-in-place tree", "Every folder viewable and removable", "Real on-disk sizes (du-style)"],
+      "See exactly what's filling your disk as a bubble map — the bigger the bubble, the more space it takes. Click into any folder, then move whatever you don't need to the Trash (reversible). Sizes are real on-disk usage, not inflated logical size.",
+      ["Bubble map of every folder", "Every folder viewable and removable", "Real on-disk sizes (du-style)"],
       startSpaceScan));
   }
   // Error is checked BEFORE the busy phases so a failed scan isn't trapped behind
@@ -1008,27 +1010,28 @@ function spaceView() {
   if (s.phase === "reclaiming") return setView(centeredSpinner("Moving selected items to the Trash…"));
   if (s.phase === "review") return setView(spaceReview());
   if (s.phase === "done") return setView(spaceResult());
-  if (!s.root) { s.phase = "idle"; return spaceView(); } // defensive: nothing to show → landing
-  setView(spaceTree());
+  if (!s.root || !s.trail.length) { s.phase = "idle"; return spaceView(); } // defensive: nothing to show → landing
+  setView(spaceBrowse());
 }
 
 function startSpaceScan() {
   const s = spaceState;
-  s.phase = "scanning"; s.error = null; s.expanded = new Set(); s.sel.clear(); s.root = null;
-  spaceInflight.clear(); // an expand still in flight belongs to the old tree
+  s.phase = "scanning"; s.error = null; s.sel.clear(); s.root = null; s.trail = []; s.back = []; s.fwd = [];
+  spaceInflight.clear(); // a load still in flight belongs to the old tree
   const gen = ++s.gen;
   spaceView();
+  // Disk capacity for the footer bar; optional, the view works without it.
+  invoke("disk_space").then((d) => {
+    s.disk = d;
+    if (gen === s.gen && state.current === "space" && s.phase === "browse") spaceView();
+  }).catch(() => {});
   // Load several levels up front (the walk already sizes the WHOLE subtree
   // regardless of depth — maxDepth only bounds how many levels are retained), so
-  // the tree arrives populated with branches you can drill into instantly;
-  // anything deeper than this still lazy-loads on expand.
+  // the first few drill-downs are instant; deeper folders lazy-load on open.
   invoke("size_tree", { root: DISK_ROOT, maxDepth: 3 })
     .then((root) => {
       if (gen !== s.gen) return; // superseded by a newer scan
-      s.root = root;
-      // Pre-expand the top-level folders so the disk shows as a populated tree
-      // immediately, not a flat row you have to click open.
-      for (const c of (root.children || [])) if (c.is_dir && Number(c.size_bytes) > 0) s.expanded.add(c.path);
+      s.root = root; s.trail = [root];
       s.phase = "browse";
     })
     // Stop is not a failure: go back to the landing, don't show an error screen.
@@ -1038,31 +1041,46 @@ function startSpaceScan() {
 // The walker's error text when a scan is stopped (`WalkError::Cancelled`).
 const isWalkCancel = (e) => String(e).includes("walk cancelled");
 
-// Expand/collapse a folder in place; lazy-load its children on first expand.
-// Two levels per fetch: every fetch walks the whole subtree to size it whatever
-// depth is kept, so keeping two means half as many walks while drilling down.
+// Paths whose children are being fetched right now (guards double fetches).
 const spaceInflight = new Set();
-function toggleExpand(node) {
+// Navigate to `trail` (a node chain), remembering where we were for Back.
+function spaceGo(trail) {
   const s = spaceState;
-  if (s.expanded.has(node.path)) { s.expanded.delete(node.path); spaceView(); return; }
-  s.expanded.add(node.path);
-  if (node._loaded || (node.children && node.children.length) || spaceInflight.has(node.path)) { spaceView(); return; }
+  s.back.push(s.trail); s.fwd = []; s.trail = trail;
+  spaceLoad(trail[trail.length - 1], true); // opening a folder retries a stopped load
+  spaceView();
+}
+const spaceOpen = (node) => spaceGo(spaceState.trail.concat(node));
+function spaceStep(from, to) {
+  const s = spaceState;
+  if (!from.length) return;
+  to.push(s.trail); s.trail = from.pop();
+  spaceLoad(s.trail[s.trail.length - 1]);
+  spaceView();
+}
+// Lazy-load a folder's children the first time it is opened. Two levels per
+// fetch: every fetch walks the whole subtree to size it whatever depth is kept,
+// so keeping two means half as many walks while drilling down.
+function spaceLoad(node, retry = false) {
+  const s = spaceState;
+  if (retry) node._stopped = false;
+  if (node._stopped || !node.is_dir || node._loaded || (node.children && node.children.length) || szOf(node) === 0 || spaceInflight.has(node.path)) return;
   spaceInflight.add(node.path);
   const gen = s.gen;
-  spaceView();
   invoke("size_tree", { root: node.path, maxDepth: 2 })
     .then((fresh) => { node.children = fresh.children || []; node._loaded = true; node._error = null; })
     .catch((e) => {
       if (gen !== s.gen) return; // this folder belonged to an older scan
-      // A stopped walk just closes the folder again (it can be reopened); only a
-      // real failure is remembered and shown as an error row, not a silent empty.
-      if (isWalkCancel(e)) s.expanded.delete(node.path);
+      // A stopped walk leaves the folder unloaded and says so (Retry / opening it
+      // again reloads); a real failure is remembered and shown. Neither may look
+      // like an empty folder.
+      if (isWalkCancel(e)) node._stopped = true;
       else { node.children = []; node._loaded = true; node._error = String(e); }
     })
     .finally(() => {
       if (gen !== s.gen) return;
       spaceInflight.delete(node.path);
-      if (state.current === "space") spaceView();
+      if (state.current === "space" && s.phase === "browse") spaceView();
     });
 }
 
@@ -1081,146 +1099,238 @@ function prunedSelection() {
 const selEntry = (c) => ({ bytes: szOf(c), count: Number(c.count) || 0 });
 function toggleSel(c) {
   const s = spaceState;
+  if (spaceLocked(c.path)) return;
   if (s.sel.has(c.path)) s.sel.delete(c.path);
   else s.sel.set(c.path, selEntry(c));
   spaceView();
 }
+const LOCKED_TIP = "Protected — your keychains hold passwords and can't be removed";
+// At the disk root: used space that no folder walk can see — the APFS system
+// volumes (Preboot, VM swap, Recovery), local snapshots, purgeable space, and
+// folders this app can't read. Shown so the root adds up to the disk's real
+// "used" figure instead of silently coming up short. Never selectable.
+function spaceHiddenBytes(cwd) {
+  const d = spaceState.disk;
+  if (cwd.path !== DISK_ROOT || !d) return 0;
+  const total = Number(d.total_bytes), gap = total - Number(d.available_bytes) - szOf(cwd);
+  return gap > total * 0.005 ? gap : 0; // ignore rounding-level differences
+}
+const HIDDEN_NAME = "System & hidden space";
+const HIDDEN_TIP = "Used space that isn't in any folder: macOS system volumes (Preboot, VM swap, Recovery), local Time Machine snapshots, purgeable space, and folders Tabibu can't read. macOS manages it — it can't be moved to the Trash.";
+const canDrill = (c) => c.is_dir && szOf(c) > 0;
+const itemsLabel = (n) => { n = Number(n) || 0; return `${n.toLocaleString()} item${n === 1 ? "" : "s"}`; };
 
-function spaceTree() {
+function spaceBrowse() {
   const s = spaceState;
-  const root = s.root;
-  const total = szOf(root);
-  const wrap = h("div", { class: "review" });
+  const cwd = s.trail[s.trail.length - 1];
+  const wrap = h("div", { class: "space" });
 
-  // header: disk summary + rescan. (No "Select all": the root is the boot disk,
-  // and one click selecting /Applications, /Users, /Library… is never the intent.)
-  const rootName = root.path === "/" ? "Macintosh HD" : (root.path.split("/").pop() || root.path);
-  wrap.append(h("div", { class: "notice", style: "margin:16px 24px 0;align-items:center" },
-    icon("folder-search"),
-    h("div", { class: "body", style: "margin:0" },
-      h("h3", {}, rootName),
-      h("p", { style: "margin:0" }, `${fmtBytes(total)} on disk · ${Number(root.count).toLocaleString()} items`)),
-    h("div", { style: "flex:1" }),
+  // top bar: back / forward, breadcrumb, rescan
+  const crumbs = h("div", { class: "space-crumbs" });
+  s.trail.forEach((n, i) => {
+    if (i) crumbs.append(icon("chevron-right", "sep"));
+    const last = i === s.trail.length - 1;
+    crumbs.append(h("button", { class: "crumb" + (last ? " last" : ""), disabled: last ? "" : null,
+      onClick: () => spaceGo(s.trail.slice(0, i + 1)) }, icon(i ? "folder" : "hard-drive"), nodeName(n)));
+  });
+  wrap.append(h("div", { class: "space-top" },
+    h("button", { class: "nav-btn", title: "Back", "aria-label": "Back", disabled: s.back.length ? null : "",
+      onClick: () => spaceStep(s.back, s.fwd) }, icon("chevron-left")),
+    h("button", { class: "nav-btn", title: "Forward", "aria-label": "Forward", disabled: s.fwd.length ? null : "",
+      onClick: () => spaceStep(s.fwd, s.back) }, icon("chevron-right")),
+    crumbs,
     h("button", { onClick: startSpaceScan }, "Rescan")));
   // Without Full Disk Access, protected folders (Mail, other apps' data, the
   // Trash…) can't be read and show as empty — say so instead of under-reporting.
   if (!state.fda) wrap.append(fdaNotice());
 
-  // nested list — depth-first over expanded branches
-  const list = h("div", { class: "list", "data-keep-scroll": "space-tree" });
-  const rows = [];
-  flattenTree(root, 0, total, rows, []);
-  if (!rows.length) list.append(h("div", { class: "dim", style: "padding:24px;text-align:center" }, "This folder is empty or unreadable."));
-  for (const r of rows) list.append(r);
-  wrap.append(list);
+  // Row ↔ bubble hover link: hovering either lights up both.
+  const linked = new Map();
+  const link = (path, el) => {
+    if (!linked.has(path)) linked.set(path, []);
+    linked.get(path).push(el);
+    el.addEventListener("mouseenter", () => linked.get(path).forEach((x) => x.classList.add("hot")));
+    el.addEventListener("mouseleave", () => linked.get(path).forEach((x) => x.classList.remove("hot")));
+    return el;
+  };
 
+  wrap.append(h("div", { class: "space-main" }, spacePanel(cwd, link), spaceStage(cwd, link)));
   wrap.append(spaceFooter());
   return wrap;
 }
 
-// Flatten expanded branches into rows (children already sorted largest-first).
-// An expanded folder that failed to read shows an error row instead of looking
-// deceptively empty (the tool exists to surface disk usage, not hide it).
-// `parentTotal` is the size of THIS node (the children's parent), so each row's
-// bar is sized relative to its own folder — magnitude reads at every depth.
-function flattenTree(node, depth, parentTotal, out, ancestorsLast) {
-  const kids = node.children || [];
+// Left: the open folder's header + its contents, largest first.
+function spacePanel(cwd, link) {
+  const s = spaceState;
+  const kids = cwd.children || [];
+  const hidden = spaceHiddenBytes(cwd);
+  const panel = h("div", { class: "space-panel" },
+    h("div", { class: "space-head" }, icon(cwd.path === "/" ? "hard-drive" : "folder", "big"),
+      h("div", { style: "min-width:0" },
+        h("div", { class: "t", title: displayPath(cwd.path) }, nodeName(cwd)),
+        h("div", { class: "dim" }, `${fmtBytes(szOf(cwd) + hidden)}${hidden ? " used" : ""}  |  ${itemsLabel(cwd.count)}`))));
+  // Scroll is kept per folder: re-rendering the same folder keeps its place,
+  // opening another one starts at its top (largest entries).
+  const list = h("div", { class: "space-list", "data-keep-scroll": `space-list:${cwd.path}` });
   // Children are sorted largest-first, so the first page holds what matters. A
   // folder with 10,000 entries would otherwise put 10,000 rows in the DOM and
   // rebuild them on every click.
-  const shown = Math.min(kids.length, node._limit || SPACE_PAGE);
-  for (let j = 0; j < shown; j++) {
-    const c = kids[j];
-    const isLast = j === kids.length - 1;
-    out.push(spaceRow(c, depth, parentTotal, ancestorsLast, isLast));
-    if (!spaceState.expanded.has(c.path)) continue;
-    const childAnc = ancestorsLast.concat(isLast);
-    if (c.children && c.children.length) flattenTree(c, depth + 1, szOf(c), out, childAnc);
-    else if (c._error) out.push(spaceErrorRow(depth + 1, childAnc));
+  const shown = Math.min(kids.length, cwd._limit || SPACE_PAGE);
+  let hiddenRow = hidden ? h("div", { class: "srow hidden", title: HIDDEN_TIP },
+    h("span", { class: "nocheck" }), icon("lock-keyhole", "ficon"),
+    h("span", { class: "nm" }, HIDDEN_NAME), h("span", { class: "sz" }, fmtBytes(hidden))) : null;
+  for (const c of kids.slice(0, shown)) {
+    if (hiddenRow && hidden >= szOf(c)) { list.append(hiddenRow); hiddenRow = null; } // in size order
+    const on = s.sel.has(c.path), locked = spaceLocked(c.path);
+    list.append(link(c.path, h("div", { class: "srow" + (on ? " on" : "") + (canDrill(c) ? " drill" : ""),
+      title: displayPath(c.path), onClick: () => (canDrill(c) ? spaceOpen(c) : toggleSel(c)) },
+      h("input", { type: "checkbox", checked: on ? "" : null, disabled: locked ? "" : null, title: locked ? LOCKED_TIP : null,
+        "aria-label": `Select ${nodeName(c)}`, onClick: (e) => { e.stopPropagation(); toggleSel(c); } }),
+      icon(c.is_dir ? "folder" : "file", "ficon" + (c.is_dir ? " dir" : "")),
+      h("span", { class: "nm" }, nodeName(c)),
+      h("span", { class: "sz" }, fmtBytes(szOf(c))))));
   }
-  if (shown < kids.length) out.push(spaceMoreRow(node, kids.slice(shown), depth, ancestorsLast));
+  if (hiddenRow) list.append(hiddenRow);
+  if (shown < kids.length) {
+    const rest = kids.slice(shown);
+    list.append(h("div", { class: "srow drill", onClick: () => { cwd._limit = shown + SPACE_PAGE; spaceView(); } },
+      icon("chevron-right", "ficon"),
+      h("span", { class: "nm dim" }, `Show ${Math.min(rest.length, SPACE_PAGE).toLocaleString()} more of ${rest.length.toLocaleString()}…`),
+      h("span", { class: "sz" }, fmtBytes(rest.reduce((a, c) => a + szOf(c), 0)))));
+  }
+  panel.append(list);
+  return panel;
 }
 const SPACE_PAGE = 200; // rows shown per folder before a "show more" row
 
-// The tail of a long folder: one row standing in for the (smaller) entries not
-// rendered yet; clicking it reveals the next page.
-function spaceMoreRow(node, rest, depth, ancestorsLast) {
-  const more = Math.min(rest.length, SPACE_PAGE);
-  return h("div", { class: "item drill",
-    onClick: () => { node._limit = (node._limit || SPACE_PAGE) + SPACE_PAGE; spaceView(); } },
-    treeGuides(depth, ancestorsLast || [], true),
-    h("span", { class: "disc placeholder" }),
-    icon("files", "ficon"),
-    h("div", { class: "path" },
-      h("div", { class: "nm" }, `Show ${more.toLocaleString()} more…`),
-      h("div", { class: "reason" }, `${rest.length.toLocaleString()} smaller items not shown · ${fmtBytes(rest.reduce((a, c) => a + szOf(c), 0))}`)));
-}
-
-// Zed-style tree indent guides: a vertical line per ancestor level that still
-// has siblings below, and a curved elbow connecting this row to its parent.
-function treeGuides(depth, ancestorsLast, isLast) {
-  const cells = [];
-  for (let i = 0; i < depth; i++) {
-    if (i < depth - 1) {
-      // Passthrough column: draw the vertical line only if that ancestor had
-      // more siblings coming (so the line visually continues past this row).
-      cells.push(h("span", { class: "tg " + (ancestorsLast[i] ? "tg-blank" : "tg-line") }));
-    } else {
-      // The connector cell for THIS row: a curved branch; keep the vertical
-      // running below it unless this is the last child.
-      cells.push(h("span", { class: "tg tg-conn" + (isLast ? "" : " cont") }));
-    }
-  }
-  // One flush container (the .item's flex gap must not space the guide columns
-  // apart, or the vertical lines wouldn't line up row-to-row).
-  return h("span", { class: "tg-wrap" }, ...cells);
-}
-
-function spaceErrorRow(depth, ancestorsLast) {
-  return h("div", { class: "item" },
-    treeGuides(depth, ancestorsLast || [], true),
-    h("span", { class: "disc placeholder" }),
-    icon("circle-alert", "ficon"),
-    h("div", { class: "path" },
-      h("div", { class: "reason" }, "Couldn't read this folder — it may need Full Disk Access.")));
-}
-
-function spaceRow(c, depth, parentTotal, ancestorsLast, isLast) {
+// Right: the open folder's biggest children as packed bubbles (area ∝ size);
+// everything past the first BUBBLES_MAX folds into one "Other items" bubble.
+const BUBBLES_MAX = 9;
+function spaceStage(cwd, link) {
   const s = spaceState;
-  const expandable = c.is_dir && szOf(c) > 0;
-  const open = s.expanded.has(c.path);
-  const loading = spaceInflight.has(c.path);
-  const frac = parentTotal > 0 ? szOf(c) / parentTotal : 0;
-  const name = c.path.split("/").pop() || c.path;
+  const stage = h("div", { class: "space-stage" });
+  if (spaceInflight.has(cwd.path)) {
+    stage.append(h("div", { class: "space-msg" }, h("div", { class: "spinner" }), "Measuring this folder…"));
+    return stage;
+  }
+  if (cwd._stopped) {
+    stage.append(h("div", { class: "space-msg" }, icon("circle-alert"), "Loading this folder was stopped.",
+      h("button", { onClick: () => { spaceLoad(cwd, true); spaceView(); } }, "Retry")));
+    return stage;
+  }
+  if (cwd._error) {
+    stage.append(h("div", { class: "space-msg" }, icon("circle-alert"), "Couldn't read this folder — it may need Full Disk Access."));
+    return stage;
+  }
+  const kids = (cwd.children || []).filter((c) => szOf(c) > 0);
+  const hidden = spaceHiddenBytes(cwd);
+  if (!kids.length && !hidden) {
+    stage.append(h("div", { class: "space-msg" }, icon("folder"), "This folder is empty."));
+    return stage;
+  }
+  const top = kids.length > BUBBLES_MAX + 1 ? kids.slice(0, BUBBLES_MAX) : kids;
+  const rest = kids.slice(top.length);
+  const items = top.map((c) => ({ node: c, bytes: szOf(c) }));
+  if (rest.length) items.push({ other: rest.length, bytes: rest.reduce((a, c) => a + szOf(c), 0) });
+  if (hidden) items.push({ hidden: true, bytes: hidden });
+  items.sort((a, b) => b.bytes - a.bytes); // pack largest first
 
-  const disclosure = expandable
-    ? h("span", { class: "disc" + (open ? " open" : "") + (loading ? " loading" : ""),
-        onClick: (e) => { e.stopPropagation(); toggleExpand(c); } },
-        icon("chevron-right"))
-    : h("span", { class: "disc placeholder" });
+  // Radius ∝ √bytes (area ∝ size), floored so a 4 KB file beside a 40 GB folder
+  // is still a visible, clickable bubble.
+  const rmax = Math.sqrt(items[0].bytes);
+  const circles = packCircles(items.map((it) => Math.max(Math.sqrt(it.bytes), rmax * 0.2)));
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const c of circles) { x0 = Math.min(x0, c.x - c.r); y0 = Math.min(y0, c.y - c.r); x1 = Math.max(x1, c.x + c.r); y1 = Math.max(y1, c.y + c.r); }
+  const W = x1 - x0, H = y1 - y0;
+  const box = h("div", { class: "bubbles", style: `aspect-ratio:${W} / ${H};width:min(92cqw, calc(92cqh * ${W / H}))` });
+  const tip = h("div", { class: "btip", role: "tooltip" });
 
-  return h("div", {
-    class: "item" + (expandable ? " drill" : ""),
-    onClick: expandable ? () => toggleExpand(c) : undefined,
-  },
-    treeGuides(depth, ancestorsLast || [], isLast),
-    disclosure,
-    h("input", { type: "checkbox", checked: s.sel.has(c.path) ? "" : null,
-      disabled: spaceLocked(c.path) ? "" : null,
-      title: spaceLocked(c.path) ? "Protected — your keychains hold passwords and can't be removed" : null,
-      onClick: (e) => { e.stopPropagation(); toggleSel(c); } }),
-    icon(c.is_dir ? "folder" : "file", "ficon"),
-    h("div", { class: "path" },
-      h("div", { class: "nm", title: displayPath(c.path) }, name),
-      h("div", { class: "reason" }, c.is_dir ? `${Number(c.count).toLocaleString()} items` : "File")),
-    h("div", { class: "szbar", title: `${(frac * 100).toFixed(1)}% of folder` }, h("i", { style: `width:${Math.min(Math.max(frac * 100, 2), 100)}%;background:${szBarColor(frac)}` })),
-    h("span", { class: "isize" }, fmtBytes(szOf(c))),
-    revealBtn(c.path));
+  items.forEach((it, i) => {
+    const c = circles[i];
+    const d = (2 * c.r) / W; // diameter as a fraction of the box width
+    const pos = `left:${((c.x - c.r - x0) / W) * 100}%;top:${((c.y - c.r - y0) / H) * 100}%;width:${d * 100}%;--d:${d};animation-delay:${i * 25}ms`;
+    const size = d >= 0.2 ? " lg" : d >= 0.11 ? " md" : " sm"; // name+size / name / icon only
+    if (it.other || it.hidden) {
+      box.append(h("div", { class: "bubble other" + size, style: pos,
+        title: it.hidden ? HIDDEN_TIP : `${it.other.toLocaleString()} smaller items · ${fmtBytes(it.bytes)} — listed on the left` },
+        icon(it.hidden ? "lock-keyhole" : "files", "bi"), h("span", { class: "bn" }, it.hidden ? HIDDEN_NAME : "Other items"),
+        h("span", { class: "bs" }, fmtBytes(it.bytes))));
+      return;
+    }
+    const n = it.node, on = s.sel.has(n.path), locked = spaceLocked(n.path);
+    const b = h("button", { class: "bubble" + size + (on ? " on" : "") + (n.is_dir ? " dir" : " file"), style: pos,
+      "aria-label": `${nodeName(n)}, ${fmtBytes(it.bytes)}${canDrill(n) ? ", open folder" : ""}`,
+      onClick: () => (canDrill(n) ? spaceOpen(n) : toggleSel(n)) },
+      icon(n.is_dir ? "folder" : "file", "bi"),
+      h("span", { class: "bn" }, nodeName(n)),
+      h("span", { class: "bs" }, fmtBytes(it.bytes)));
+    // Selection dot on the bubble's upper-left rim (shown on hover / when ticked).
+    const pick = h("input", { type: "checkbox", class: "bpick", checked: on ? "" : null, disabled: locked ? "" : null,
+      title: locked ? LOCKED_TIP : `Select ${nodeName(n)}`, "aria-label": `Select ${nodeName(n)}`,
+      style: `left:${((c.x - c.r * 0.72 - x0) / W) * 100}%;top:${((c.y - c.r * 0.72 - y0) / H) * 100}%`,
+      onClick: (e) => { e.stopPropagation(); toggleSel(n); } });
+    const show = () => {
+      tip.replaceChildren(h("div", { class: "tn" }, nodeName(n)),
+        h("div", {}, `Size: ${fmtBytes(it.bytes)}${n.is_dir ? `  |  ${itemsLabel(n.count)}` : ""}`),
+        h("div", { class: "tp" }, displayPath(n.path)));
+      // Beside the bubble, on whichever side has more room.
+      const right = c.x - x0 < W / 2;
+      tip.style.left = right ? `${((c.x + c.r * 0.6 - x0) / W) * 100}%` : "";
+      tip.style.right = right ? "" : `${((x1 - c.x + c.r * 0.6) / W) * 100}%`;
+      tip.style.top = `${((c.y - y0) / H) * 100}%`;
+      tip.classList.add("show");
+    };
+    const hide = () => tip.classList.remove("show");
+    for (const el of [b, pick]) {
+      el.addEventListener("mouseenter", show); el.addEventListener("mouseleave", hide);
+      el.addEventListener("focus", show); el.addEventListener("blur", hide);
+      link(n.path, el);
+    }
+    box.append(b, pick);
+  });
+  box.append(tip);
+  stage.append(box);
+  return stage;
+}
+
+// Greedy front-placement circle packing for a handful of circles (≤ 10): place
+// each (largest first) at the non-overlapping spot nearest the centre, trying
+// positions tangent to every placed circle and to every placed pair. Slightly
+// favours horizontal spread to suit a wide stage.
+// ponytail: O(n³) candidates — fine for ≤ 10 bubbles; d3-hierarchy's pack if this ever shows hundreds.
+function packCircles(radii, gap = 0.04) {
+  const placed = [];
+  for (const r0 of radii) {
+    const r = r0 * (1 + gap);
+    if (!placed.length) { placed.push({ x: 0, y: 0, r }); continue; }
+    let best = null;
+    const tryAt = (x, y) => {
+      if (placed.some((q) => Math.hypot(q.x - x, q.y - y) < q.r + r - 1e-9)) return;
+      const score = Math.hypot(x / 1.35, y);
+      if (!best || score < best.score) best = { x, y, score };
+    };
+    for (const a of placed) {
+      for (let k = 0; k < 16; k++) { const t = (k * Math.PI) / 8; tryAt(a.x + (a.r + r) * Math.cos(t), a.y + (a.r + r) * Math.sin(t)); }
+      for (const b of placed) {
+        if (a === b) continue;
+        // Centres at distance a.r+r from a and b.r+r from b: intersect two circles.
+        const dx = b.x - a.x, dy = b.y - a.y, dd = Math.hypot(dx, dy);
+        const ra = a.r + r, rb = b.r + r;
+        if (dd === 0 || dd > ra + rb) continue;
+        const l = (ra * ra - rb * rb + dd * dd) / (2 * dd), hh = Math.sqrt(Math.max(0, ra * ra - l * l));
+        const mx = a.x + (l * dx) / dd, my = a.y + (l * dy) / dd;
+        tryAt(mx + (hh * dy) / dd, my - (hh * dx) / dd);
+        tryAt(mx - (hh * dy) / dd, my + (hh * dx) / dd);
+      }
+    }
+    placed.push({ x: best.x, y: best.y, r });
+  }
+  return placed.map((p) => ({ x: p.x, y: p.y, r: p.r / (1 + gap) }));
 }
 
 // "1 item in total" / "12 items in total" — the pick itself plus everything in it
 // (folders included, so not "files").
-const nItems = (n) => `${n.toLocaleString()} item${n === 1 ? "" : "s"} in total`;
+const nItems = (n) => `${itemsLabel(n)} in total`;
 // Totals over the de-duplicated selection, using physical on-disk bytes.
 function spaceSelTotals() {
   const s = spaceState;
@@ -1230,19 +1340,18 @@ function spaceSelTotals() {
   return { paths, bytes, items };
 }
 
-// Size-bar colour keyed to magnitude (fraction of the PARENT folder, so it's
-// meaningful at every depth — not drowned out by the whole-disk total): amber
-// for a big slice of its folder, accent for medium, a faded accent for small.
-const szBarColor = (f) => f >= 0.4 ? "#f59e0b" : f >= 0.15 ? "var(--accent)" : "color-mix(in srgb, var(--accent) 50%, transparent)";
-
 function spaceFooter() {
   const s = spaceState;
   const { paths, bytes, items } = spaceSelTotals();
   const n = paths.length;
-  return h("div", { class: "reclaim-bar" },
-    h("div", {}, n
-      ? `${n} selected · ${fmtBytes(bytes)} · ${nItems(items)}`
-      : h("span", { class: "dim" }, "Open folders to explore; tick anything to remove it (reversible).")),
+  const d = s.disk, used = d ? Number(d.total_bytes) - Number(d.available_bytes) : 0;
+  return h("div", { class: "reclaim-bar space-foot" },
+    d && Number(d.total_bytes) > 0 ? h("div", { class: "space-disk" },
+      h("div", { class: "row" }, h("b", {}, "Macintosh HD"), h("span", { class: "dim" }, `${fmtBytes(used)} of ${fmtBytes(Number(d.total_bytes))} used`)),
+      h("div", { class: "bar" }, h("i", { style: `width:${(used / Number(d.total_bytes)) * 100}%` }))) : null,
+    h("div", { class: "space-selsum" }, icon("info"), n
+      ? `${n} selected  |  ${fmtBytes(bytes)} · ${nItems(items)}`
+      : h("span", { class: "dim" }, "No items selected  |  click a bubble to open it, tick to remove")),
     h("div", { style: "flex:1" }),
     n ? h("button", { onClick: () => { s.sel.clear(); spaceView(); } }, "Clear") : null,
     // Two paths, as requested: review the exact list first, OR trash directly.
@@ -1369,7 +1478,7 @@ function spaceResult() {
   const sb = skippedBox(r, "Skipped (left untouched):");
   if (sb) c.append(sb);
   // Back to the scan landing — the user re-scans explicitly.
-  c.append(h("button", { class: "primary", onClick: () => { spaceState.phase = "idle"; spaceState.root = null; spaceState.expanded = new Set(); spaceView(); } }, "Done"));
+  c.append(h("button", { class: "primary", onClick: () => { spaceState.phase = "idle"; spaceState.root = null; spaceState.trail = []; spaceView(); } }, "Done"));
   return c;
 }
 
@@ -2839,7 +2948,7 @@ async function devArtifactsView() {
   setTitle("Build artifacts", []);
   const d = daState;
   if (d.phase === "idle") return setView(heroLanding("package", "Rebuildable build artifacts",
-    "Find build & dependency folders that regenerate from source — Rust target/, node_modules, dist/build, __pycache__/.venv, .gradle, Pods, DerivedData, .terraform and more — across your home. Review, then move what you don't need to the Trash (reversible).",
+    "Find build & dependency folders that regenerate from source — Rust target/, node_modules, dist/build, C/C++ CMake & Meson build trees (build, build_*, asan…), Lean .lake, graphify-out, __pycache__/.venv, .gradle, Pods, DerivedData, .terraform and more — across your home. Review, then move what you don't need to the Trash (reversible).",
     ["Scans your whole home", "Only flags dirs a project can rebuild", "You choose what to remove"],
     scanDevArtifacts));
   if (d.phase === "scanning") return setView(cancellableSpinner("Scanning for build artifacts…"));
