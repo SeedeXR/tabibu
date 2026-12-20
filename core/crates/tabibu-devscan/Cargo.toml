@@ -10,6 +10,7 @@ publish = false
 tabibu-engine.workspace = true
 tabibu-walk.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
