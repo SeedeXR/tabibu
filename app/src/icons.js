@@ -23,6 +23,7 @@ export const ICONS = {
   "folder_search": `<path d="M10.7 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v4.1" />  <path d="m21 21-1.9-1.9" />  <circle cx="17" cy="17" r="3" />`,
   "info": `<circle cx="12" cy="12" r="10" />  <path d="M12 16v-4" />  <path d="M12 8h.01" />`,
   "chevron_right": `<path d="m9 18 6-6-6-6" />`,
+  "chevron_left": `<path d="m15 18-6-6 6-6" />`,
   "rotate_ccw": `<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />  <path d="M3 3v5h5" />`,
   "lock_keyhole": `<circle cx="12" cy="16" r="1" />  <rect x="3" y="10" width="18" height="12" rx="2" />  <path d="M7 10V7a5 5 0 0 1 10 0v3" />`,
   "circle_alert": `<circle cx="12" cy="12" r="10" />  <line x1="12" x2="12" y1="8" y2="12" />  <line x1="12" x2="12.01" y1="16" y2="16" />`,
