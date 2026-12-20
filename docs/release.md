@@ -41,7 +41,7 @@ flowchart LR
 Dashed boxes are **externally blocked** (no Developer ID / notarization
 credentials). `tauri build` activates them automatically when the Apple secrets
 are present (see `.github/workflows/release.yml`). On a `v*` tag the release
-workflow (macos-14) builds the universal bundle and uploads the DMG from
+workflow (macos-latest) builds the universal bundle and uploads the DMG from
 `app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/`.
 
 ## Build locally
@@ -69,7 +69,7 @@ cd app && npx tauri icon /path/to/tabibu-app-icon.png   # writes app/src-tauri/i
 | `scripts/bench-gate.sh` | Criterion regression gate (>5% mean) on a *consistent* machine; `--update-baseline` to bless, `--smoke` for CI |
 | `scripts/uninstall-tabibu.sh` | User-facing uninstaller; dry-run by default, `--yes` to delete |
 
-## Continuous integration (all macos-14)
+## Continuous integration (all macos-latest — GitHub's newest macOS runner, currently macOS 26 arm64)
 
 | Workflow | Jobs |
 |---|---|
