@@ -1118,6 +1118,9 @@ function spaceHiddenBytes(cwd) {
 const HIDDEN_NAME = "System & hidden space";
 const HIDDEN_TIP = "Used space that isn't in any folder: macOS system volumes (Preboot, VM swap, Recovery), local Time Machine snapshots, purgeable space, and folders Tabibu can't read. macOS manages it — it can't be moved to the Trash.";
 const canDrill = (c) => c.is_dir && szOf(c) > 0;
+// "6 Dec 2026 at 13:01" in the user's locale (walker gives Unix seconds).
+const fmtModified = (secs) => new Date(secs * 1000).toLocaleString(undefined,
+  { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
 const itemsLabel = (n) => { n = Number(n) || 0; return `${n.toLocaleString()} item${n === 1 ? "" : "s"}`; };
 
 function spaceBrowse() {
@@ -1188,7 +1191,8 @@ function spacePanel(cwd, link) {
         "aria-label": `Select ${nodeName(c)}`, onClick: (e) => { e.stopPropagation(); toggleSel(c); } }),
       icon(c.is_dir ? "folder" : "file", "ficon" + (c.is_dir ? " dir" : "")),
       h("span", { class: "nm" }, nodeName(c)),
-      h("span", { class: "sz" }, fmtBytes(szOf(c))))));
+      h("span", { class: "sz" }, fmtBytes(szOf(c))),
+      revealBtn(c.path))));
   }
   if (hiddenRow) list.append(hiddenRow);
   if (shown < kids.length) {
@@ -1272,6 +1276,7 @@ function spaceStage(cwd, link) {
     const show = () => {
       tip.replaceChildren(h("div", { class: "tn" }, nodeName(n)),
         h("div", {}, `Size: ${fmtBytes(it.bytes)}${n.is_dir ? `  |  ${itemsLabel(n.count)}` : ""}`),
+        ...(n.modified ? [h("div", {}, `Modified: ${fmtModified(n.modified)}`)] : []), // replaceChildren would print "null"
         h("div", { class: "tp" }, displayPath(n.path)));
       // Beside the bubble, on whichever side has more room.
       const right = c.x - x0 < W / 2;
@@ -2948,7 +2953,7 @@ async function devArtifactsView() {
   setTitle("Build artifacts", []);
   const d = daState;
   if (d.phase === "idle") return setView(heroLanding("package", "Rebuildable build artifacts",
-    "Find build & dependency folders that regenerate from source — Rust target/, node_modules, dist/build, C/C++ CMake & Meson build trees (build, build_*, asan…), Lean .lake, graphify-out, __pycache__/.venv, .gradle, Pods, DerivedData, .terraform and more — across your home. Review, then move what you don't need to the Trash (reversible).",
+    "Find build & dependency folders that regenerate from source — Rust target/, node_modules, dist/build, C/C++ build trees from CMake, Meson, autotools or plain make (build, build_*, asan…), PyInstaller build/, Lean .lake, graphify-out, __pycache__/.venv, .gradle, Pods, DerivedData, .terraform and more — across your home. Review, then move what you don't need to the Trash (reversible).",
     ["Scans your whole home", "Only flags dirs a project can rebuild", "You choose what to remove"],
     scanDevArtifacts));
   if (d.phase === "scanning") return setView(cancellableSpinner("Scanning for build artifacts…"));

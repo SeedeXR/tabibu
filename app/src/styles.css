@@ -302,6 +302,9 @@ button.lg { padding: 9px 20px; font-size: 14px; }
 .srow .sz { font-family: var(--mono); font-size: 12px; color: var(--text-dim); white-space: nowrap; }
 .srow.hidden { cursor: help; color: var(--text-dim); }
 .srow .nocheck { width: 16px; flex: none; }
+/* Reveal stays out of the way until the row is hovered or focused. */
+.srow .reveal-btn { opacity: 0; transition: opacity var(--dur-fast); }
+.srow:hover .reveal-btn, .srow.hot .reveal-btn, .srow .reveal-btn:focus-visible { opacity: 1; }
 .srow.drill:hover .nm { color: var(--view-accent, var(--accent)); }
 
 .space-stage {
