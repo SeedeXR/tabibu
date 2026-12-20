@@ -90,6 +90,14 @@ sign_app() {
 
 case "${1:-}" in
   --remove) remove_identity; exit 0 ;;
+  # Unlock + list the dedicated keychain so a signer (tauri build) can use the
+  # identity non-interactively — it locks again at every login.
+  --unlock)
+    # Never mint a password here: a new one can't open the existing keychain
+    # and would be saved over the real one.
+    [ -f "$KC" ] && [ -f "$PW_FILE" ] || { echo "  ⚠ signing keychain or its password file is missing" >&2; exit 1; }
+    security unlock-keychain -p "$(cat "$PW_FILE")" "$KC" || exit 1
+    add_to_search_list; exit 0 ;;
   -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
 esac
 
