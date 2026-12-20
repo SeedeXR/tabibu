@@ -6,7 +6,7 @@
 //! Gradle/Java `build`/`.gradle`, Xcode `DerivedData`, CocoaPods `Pods/`,
 //! Flutter `.dart_tool/`, Terraform `.terraform/`, Lean `.lake/`, graphify
 //! `graphify-out/`, PyInstaller `build/`, and C/C++ build trees from CMake,
-//! Meson, autotools or plain make (`build`, `build_*`, `build-asan`, `obj`, … —
+//! Meson, autotools, waf or plain make (`build`, `build_*`, `build-asan`, `obj`, … —
 //! any name), and so on.
 //!
 //! Safety invariant: a directory is only flagged when it is unambiguously an
@@ -337,7 +337,8 @@ fn pyinstaller_build(dir: &Path, specs: &[String]) -> bool {
 /// `build-asan`, `cmake-build-debug`, `out/release`, `~/builds/x`, …).
 /// Recognized by CONTENT only, and only when regenerable: the tree's own record
 /// of its source dir (CMake's `CMAKE_HOME_DIRECTORY`, Meson's
-/// `directories.source`, autotools' `srcdir` in `config.status`) must name a
+/// `directories.source`, autotools' `srcdir` in `config.status`, waf's `top_dir`
+/// in `.lock-waf_*`) must name a
 /// DIFFERENT, still-existing directory holding the project file; the tree must
 /// not hold a project file itself; and it must be a dedicated build dir
 /// ([`dedicated_build_dir`]). An in-source build, a COPY of such a project
@@ -368,6 +369,39 @@ fn recorded_build(dir: &Path) -> Option<(&'static str, &'static str)> {
                 "autotools-build",
                 "re-run configure, then make",
                 "configure",
+                "config.log",
+                src,
+            )
+        } else if dir.join("c4che").is_dir() {
+            // waf (Ardour…): the build dir keeps a copy of the source's
+            // `.lock-waf_<platform>_build`, naming both trees. ONLY the
+            // `out_dir`/`top_dir` lines are read — the file also records the whole
+            // configure-time environment (tokens and keys included).
+            let lock = std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(".lock-waf_"))?;
+            let text = std::fs::read_to_string(lock.path()).ok()?;
+            let field = |key: &str| {
+                text.lines().find_map(|l| {
+                    l.strip_prefix(key)?
+                        .strip_prefix(" = '")?
+                        .strip_suffix('\'')
+                        .map(PathBuf::from)
+                })
+            };
+            // A copied or moved tree still names its old out_dir → not this one.
+            let out = std::fs::canonicalize(field("out_dir")?).ok()?;
+            if out != std::fs::canonicalize(dir).ok()? {
+                return None;
+            }
+            // config.log, not c4che: waf writes it first, and a big configure
+            // (Ardour's) runs for minutes before c4che appears.
+            let src = field("top_dir")?;
+            (
+                "waf-build",
+                "./waf configure build",
+                "wscript",
                 "config.log",
                 src,
             )
@@ -1043,6 +1077,32 @@ mod tests {
         w("at2/src/main.c", "");
         w("at2/src/config.log", "");
         w("at2/src/config.status", "srcdir='..'\n");
+        // waf (Ardour): the build dir's copy of `.lock-waf_*` names itself as
+        // out_dir and the source as top_dir → flagged. A copied/moved build dir
+        // (out_dir names another place) or a top_dir without a wscript → never.
+        let lock = |build: &str, top: &str| {
+            let out = root.join(build).display().to_string();
+            let top = root.join(top).display().to_string();
+            format!("argv = ['./waf']\nenviron = {{'SECRET': 'x'}}\nout_dir = '{out}'\ntop_dir = '{top}'\n")
+        };
+        w("wf/wscript", "");
+        w("wf/build/config.log", "");
+        w("wf/build/c4che/_cache.py", "");
+        w("wf/build/.lock-waf_darwin_build", &lock("wf/build", "wf"));
+        w("wf/build/src/main.c.1.o", "");
+        w("wf2/wscript", "");
+        w("wf2/build-copy/config.log", "");
+        w("wf2/build-copy/c4che/_cache.py", "");
+        w(
+            "wf2/build-copy/.lock-waf_darwin_build",
+            &lock("wf/build", "wf2"),
+        );
+        w("wf3/build/config.log", "");
+        w("wf3/build/c4che/_cache.py", "");
+        w(
+            "wf3/build/.lock-waf_darwin_build",
+            &lock("wf3/build", "wf3"),
+        );
         // PyInstaller: build/<app>/Analysis-00.toc next to <app>.spec → flagged;
         // a build/ beside a .spec without the work dir → not.
         w("py/app.spec", "");
@@ -1066,6 +1126,7 @@ mod tests {
         assert_eq!(kind_of("mk2/out-release"), Some("make-build"));
         assert_eq!(kind_of("at/_build"), Some("autotools-build"));
         assert_eq!(kind_of("py/build"), Some("pyinstaller-build"));
+        assert_eq!(kind_of("wf/build"), Some("waf-build"));
         for never in [
             "v/lib",
             "vl/build",
@@ -1078,6 +1139,8 @@ mod tests {
             "intree/sub",
             "notes",
             "at2/src",
+            "wf2/build-copy",
+            "wf3/build",
             "py2/build",
             "py3/build",
         ] {
